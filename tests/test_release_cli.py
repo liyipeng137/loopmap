@@ -9,6 +9,7 @@
 - Invalid CLI inputs fail before inference, decoder work, or output writes.
 - Video capture is released on decoder and frame-write errors.
 - Tiny CPU inference writes usable NPZ/PLY and converts to a COLMAP bundle.
+- High-resolution inference passes through adaptive and fixed iteration limits.
 - PLY filtering skips nonfinite samples and handles an empty result.
 - Sky segmentation handles constant/invalid responses and local model paths.
 - Mixed-aspect CLI policy, broken symlinks, bad devices, and directory outputs
@@ -19,6 +20,7 @@ import json
 import sys
 from argparse import Namespace
 from pathlib import Path
+from unittest.mock import Mock
 from zipfile import ZipFile
 
 import cv2
@@ -26,7 +28,13 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from loopmap.cli import benchmark_memory, demo, export_colmap, infer
+from loopmap.cli import (
+    benchmark_memory,
+    demo,
+    export_colmap,
+    infer,
+    infer_highres,
+)
 from loopmap.inference import LoopMapper
 from loopmap.utils.export import point_cloud, write_ply
 from loopmap.utils.sky import (
@@ -47,6 +55,12 @@ def _run(command, monkeypatch, *args):
         (infer, ["--steps", "0"], "positive integer"),
         (infer, ["--video-every", "0"], "positive integer"),
         (infer, [], "video file not found"),
+        (infer_highres, ["--max-steps", "0"], "positive integer"),
+        (
+            infer_highres,
+            ["--steps", "2", "--max-steps", "4"],
+            "not allowed with argument --steps",
+        ),
         (
             demo,
             ["--decode-steps", "1,oops"],
@@ -223,6 +237,49 @@ def test_inference_and_export(tmp_path, tiny_model, monkeypatch, capsys):
     )
     summary = json.loads((output / "summary.json").read_text(encoding="utf-8"))
     assert summary["files"] == ["K_stop.npz"]
+
+
+@pytest.mark.parametrize(
+    ("option", "loop_kwargs"),
+    [
+        ("--max-steps", {"max_steps": 2}),
+        ("--steps", {"max_steps": 2, "adaptive_stopping": False}),
+    ],
+)
+def test_highres_loop_limits(
+    tmp_path, tiny_model, monkeypatch, option, loop_kwargs
+):
+    images = tmp_path / "images"
+    images.mkdir()
+    Image.new("RGB", (32, 32), (125, 125, 125)).save(images / "frame.png")
+    checkpoint = tmp_path / "checkpoint.safetensors"
+    checkpoint.touch()
+    mapper = LoopMapper(tiny_model, "cpu")
+    loop = Mock(wraps=mapper.loop)
+    monkeypatch.setattr(mapper, "loop", loop)
+    monkeypatch.setattr(LoopMapper, "from_checkpoint", lambda *a, **kw: mapper)
+
+    output = tmp_path / "scene"
+    _run(
+        infer_highres,
+        monkeypatch,
+        "--checkpoint",
+        checkpoint,
+        "--images",
+        images,
+        "--output",
+        output,
+        "--long-side",
+        16,
+        option,
+        2,
+        "--device",
+        "cpu",
+    )
+
+    assert loop.call_count == 1
+    assert loop.call_args.kwargs == loop_kwargs
+    assert (output / "sparse/0/cameras.bin").is_file()
 
 
 def test_colmap_cli_reports_missing_keys(tmp_path, monkeypatch, capsys):

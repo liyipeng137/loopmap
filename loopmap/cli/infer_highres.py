@@ -52,8 +52,14 @@ def main() -> None:
         default=512,
         help="inference long side",
     )
-    parser.add_argument(
+    passes = parser.add_mutually_exclusive_group()
+    passes.add_argument(
         "--steps", type=positive_int, help="fixed passes (default: adaptive)"
+    )
+    passes.add_argument(
+        "--max-steps",
+        type=positive_int,
+        help="maximum passes with adaptive stopping",
     )
     parser.add_argument(
         "--max-points",
@@ -140,7 +146,9 @@ def main() -> None:
                 host_offload_above_patches=0 if args.offload else None,
             )
         if args.steps is None:
-            reconstruction = mapper.loop(sequence.images).primary
+            reconstruction = mapper.loop(
+                sequence.images, max_steps=args.max_steps
+            ).primary
         else:
             reconstruction = mapper.loop(
                 sequence.images, max_steps=args.steps, adaptive_stopping=False
