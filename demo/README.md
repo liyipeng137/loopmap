@@ -70,6 +70,19 @@ Extract the archive and open `sparse/0` in COLMAP with `images/` as the image di
 - `--max-points` is a global cap distributed as evenly across views as available observations allow (`--max-points 0` keeps only cameras and images).
 - Each sampled 3D point has one source-pixel observation, not a multi-view track for bundle adjustment.
 
+### Full-resolution COLMAP scene
+
+```bash
+loopmap-infer-highres --images frames/ --checkpoint loopmap.safetensors \
+    --output scene-high/ --offload
+```
+
+For example, the command runs inference at `512×384` for `1920×1440` photos and writes full-resolution JPEGs to `scene-high/images/`. Already oriented RGB JPEGs are copied directly. The cameras, observations and up to 100,000 low-resolution point samples are in `scene-high/sparse/0/`. Intrinsics and 2D observations are mapped to the exported image grid. Source images must have the same EXIF-oriented size and admit an exact uniform resize to the patch-aligned inference grid.
+
+For HEIC or HEIF input, install the optional decoder with `python -m pip install ".[heic]"` from the repository root, then pass the original photo directory to the same command.
+
+`--checkpoint` loads local weights without contacting Hugging Face. Omit it to use `facebook/loopmap` from the Hub. `--offload` is optional for CUDA inference, and the default stopping rule is adaptive. In a checkout, the same command is available as `python -m loopmap.cli.infer_highres`. For PERF-GS, select the output directory as `--scene` and pass `--downsample 1` to train at the exported resolution.
+
 ## Offline keyframe SLAM
 
 LoopMap performs offline reconstruction on uniformly strided keyframes and interpolates a trajectory for the remaining frames (only keyframes have reconstructed depth). See [SLAM timing, budgets, and exports](../docs/slam.md) for endpoint-aware stride rules, budget overrides, and video timestamp handling.

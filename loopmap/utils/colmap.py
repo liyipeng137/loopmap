@@ -11,12 +11,13 @@ from __future__ import annotations
 import io
 import operator
 import struct
+from collections.abc import Sequence
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageOps
 from scipy.spatial.transform import Rotation
 
 _IMAGE_POINT = np.dtype([("xy", "<f8", (2,)), ("id", "<u8")])
@@ -113,24 +114,31 @@ def write_colmap_zip(
     keep_mask: np.ndarray | None = None,
     filter_black: bool = False,
     filter_white: bool = False,
+    source_images: Sequence[str | Path] | None = None,
 ) -> None:
-    """Write a ZIP with ``sparse/0/*.bin`` and the corresponding PNG images.
+    """Write a ZIP with ``sparse/0/*.bin`` and the corresponding images.
 
     ``images`` is normalized RGB (V, 3, H, W), ``points`` is (V, H, W, 3),
     ``camera_to_world`` is (V, 4, 4), and ``intrinsics`` is (V, 3, 3). The
     optional boolean ``keep_mask`` selects pixels in (V, H, W). Poses must
     be rigid SE(3) transforms and intrinsics standard zero-skew pinhole K.
-    World poses and scale are preserved at inference resolution. At most
+    World poses and scale are preserved. If ``source_images`` is supplied,
+    each EXIF-oriented source must be the uncropped, proportionally scaled
+    counterpart of its inference image. Export source-resolution JPEGs and
+    lift camera intrinsics and observations to that grid. At most
     ``max_points`` eligible pixels are sampled, balanced across views as far as
-    their available pixels allow. Nonfinite colors are black in the PNG and
-    are not used for points. Each sample has one source observation, not a
-    matched multi-view track; the export is not a bundle-adjustment input.
+    their available pixels allow. Nonfinite inference colors are black in the
+    exported inference PNG and are not used for points. Each sample has one
+    source observation, not a matched multi-view track. The export is not a
+    bundle-adjustment input.
     """
     if images.ndim != 4 or images.shape[1] != 3:
         raise ValueError("images must be (V, 3, H, W)")
     views, _, height, width = images.shape
     if min(views, height, width) < 1:
         raise ValueError("expected at least one nonempty image")
+    if source_images is not None and len(source_images) != views:
+        raise ValueError("expected one source image per view")
     if points.shape != (views, height, width, 3):
         raise ValueError("points must match the images")
     if keep_mask is not None and (
@@ -208,22 +216,77 @@ def write_colmap_zip(
             count = 0
             for index in range(views):
                 image_id = index + 1
-                name = f"frame_{image_id:06d}.png"
+                extension = "png" if source_images is None else "jpg"
+                name = f"frame_{image_id:06d}.{extension}"
+                rgb = images[index].transpose(1, 2, 0)
+                rgb = np.where(
+                    np.isfinite(rgb).all(axis=2, keepdims=True), rgb, 0
+                )
+                rgb8 = (np.clip(rgb, 0, 1) * 255).round().astype(np.uint8)
+                export_width, export_height = width, height
+                if source_images is None:
+                    export_image = Image.fromarray(rgb8)
+                else:
+                    source_path = source_images[index]
+                    with Image.open(source_path) as source:
+                        if (
+                            source.format == "JPEG"
+                            and source.mode == "RGB"
+                            and source.getexif().get(274, 1) == 1
+                        ):
+                            # Keep already oriented JPEGs byte-for-byte.
+                            export_width, export_height = source.size
+                            out.write(source_path, f"images/{name}", ZIP_STORED)
+                            export_image = None
+                        else:
+                            export_image = ImageOps.exif_transpose(
+                                source
+                            ).convert("RGB")
+                            export_width, export_height = export_image.size
+                    if (
+                        export_width < width
+                        or export_width * height != export_height * width
+                    ):
+                        raise ValueError(
+                            "source image must be an uncropped proportional "
+                            f"upscale: {source_path}"
+                        )
+                if export_image is not None:
+                    with io.BytesIO() as encoded:
+                        if source_images is None:
+                            export_image.save(encoded, format="PNG")
+                        else:
+                            export_image.save(
+                                encoded,
+                                format="JPEG",
+                                quality=95,
+                                subsampling=0,
+                                icc_profile=export_image.info.get(
+                                    "icc_profile"
+                                ),
+                            )
+                        out.writestr(
+                            f"images/{name}", encoded.getvalue(), ZIP_STORED
+                        )
+
+                pixel_scale = export_width / width
                 fx, fy = intrinsics[index, (0, 1), (0, 1)]
                 cx, cy = intrinsics[index, :2, 2]
                 # LoopMap samples integer pixel centers; COLMAP centers its
-                # first pixel at (0.5, 0.5). Shift both K and observations.
+                # first pixel at (0.5, 0.5). Scale in COLMAP coordinates.
+                focal = np.array([fx, fy], dtype=np.float64) * pixel_scale
+                center = (
+                    np.array([cx, cy], dtype=np.float64) + 0.5
+                ) * pixel_scale
                 cameras.write(
                     struct.pack(
                         "<iiQQ4d",
                         image_id,
                         1,
-                        width,
-                        height,
-                        fx,
-                        fy,
-                        cx + 0.5,
-                        cy + 0.5,
+                        export_width,
+                        export_height,
+                        *focal,
+                        *center,
                     )
                 )
                 image_records.write(
@@ -252,14 +315,6 @@ def write_colmap_zip(
                     )
                 )
                 image_records.write(name.encode("ascii") + b"\0")
-                rgb = images[index].transpose(1, 2, 0)
-                rgb = np.where(
-                    np.isfinite(rgb).all(axis=2, keepdims=True), rgb, 0
-                )
-                rgb8 = (np.clip(rgb, 0, 1) * 255).round().astype(np.uint8)
-                with io.BytesIO() as png:
-                    Image.fromarray(rgb8).save(png, format="PNG")
-                    out.writestr(f"images/{name}", png.getvalue(), ZIP_STORED)
 
                 xyz = points[index].reshape(-1, 3)
                 budget = quotas[index]
@@ -277,7 +332,9 @@ def write_colmap_zip(
                 image_records.write(struct.pack("<Q", n))
                 pixels = np.empty(n, dtype=_IMAGE_POINT)
                 y, x = np.divmod(selected, width)
-                pixels["xy"] = np.stack([x + 0.5, y + 0.5], axis=1)
+                pixels["xy"] = (
+                    np.stack([x + 0.5, y + 0.5], axis=1) * pixel_scale
+                )
                 pixels["id"] = np.arange(count + 1, count + n + 1)
                 image_records.write(pixels.tobytes())
 
@@ -290,7 +347,7 @@ def write_colmap_zip(
                 )
                 with np.errstate(over="ignore", invalid="ignore"):
                     projected = xyz_cam[:, :2] / xyz_cam[:, 2:]
-                    projected = projected * [fx, fy] + [cx + 0.5, cy + 0.5]
+                    projected = projected * focal + center
                     error = np.linalg.norm(projected - pixels["xy"], axis=1)
                 if not np.isfinite(error).all():
                     raise ValueError(

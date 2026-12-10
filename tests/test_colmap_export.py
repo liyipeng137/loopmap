@@ -8,11 +8,13 @@
 
 - Binary export includes matching images, poses and bounded source tracks.
 - COLMAP reads the model and projects the exported observations correctly.
+- Source-resolution export writes oriented JPEGs and lifts cameras and tracks.
 - The point cap redistributes spare quotas, including points-only and zero caps.
 - Non-rigid transforms and unsupported intrinsics are rejected.
 - Extreme coordinates that overflow reprojection error are skipped.
 """
 
+import io
 import struct
 from pathlib import Path
 from zipfile import ZipFile
@@ -125,6 +127,69 @@ def test_colmap_reads_binary_bundle(tmp_path: Path, colmap_data: dict) -> None:
             xyz = pose.rotation.matrix() @ point.xyz + pose.translation
             xy = xyz[:2] / xyz[2] * [fx, fy] + [cx, cy]
             assert np.allclose(xy, observation.xy)
+
+
+def test_colmap_source_resolution(tmp_path, colmap_data):
+    pycolmap = pytest.importorskip("pycolmap")
+    jpeg = tmp_path / "oriented.jpg"
+    Image.new("RGB", (30, 15), "red").save(jpeg)
+    rotated = tmp_path / "rotated.jpg"
+    rgb = Image.fromarray(
+        np.arange(15 * 30 * 3, dtype=np.uint8).reshape(30, 15, 3)
+    )
+    exif = Image.Exif()
+    exif[274] = 6
+    rgb.save(rotated, exif=exif)
+
+    poses = colmap_data["camera_to_world"]
+    k = np.repeat(np.array([[[8, 0, 4], [0, 8, 2], [0, 0, 1]]]), 2, axis=0)
+    y, x = np.indices((4, 8))
+    camera_points = np.stack([(x - 4) / 4, (y - 2) / 4, x * 0 + 2], axis=-1)
+    points = camera_points @ poses[:, None, :3, :3].transpose(0, 1, 3, 2)
+    points += poses[:, None, None, :3, 3]
+    archive_path = tmp_path / "high.zip"
+    write_colmap_zip(
+        archive_path,
+        camera_to_world=poses,
+        intrinsics=k,
+        points=points,
+        images=np.full((2, 3, 4, 8), 0.5),
+        source_images=[jpeg, rotated],
+    )
+    with ZipFile(archive_path) as archive:
+        assert archive.read("images/frame_000001.jpg") == jpeg.read_bytes()
+        archive.extractall(tmp_path)
+    with (
+        Image.open(rotated) as stored,
+        Image.open(tmp_path / "images/frame_000002.jpg") as reoriented,
+        io.BytesIO() as expected,
+    ):
+        assert reoriented.format == "JPEG" and reoriented.size == (30, 15)
+        assert reoriented.getexif().get(274, 1) == 1
+        stored.transpose(Image.Transpose.ROTATE_270).save(
+            expected, format="JPEG", quality=95, subsampling=0
+        )
+        with Image.open(expected) as expected_rgb:
+            np.testing.assert_array_equal(reoriented, expected_rgb)
+
+    model = pycolmap.Reconstruction(tmp_path / "sparse" / "0")
+    expected_xy = np.column_stack([x.ravel() + 0.5, y.ravel() + 0.5]) * 3.75
+    assert model.num_reg_images() == 2 and model.num_points3D() == 64
+    for image_id, image in model.images.items():
+        index = image_id - 1
+        camera = model.cameras[image.camera_id]
+        assert (camera.width, camera.height) == (30, 15)
+        np.testing.assert_allclose(camera.params, [30, 30, 16.875, 9.375])
+        np.testing.assert_allclose(
+            image.projection_center(), poses[index, :3, 3]
+        )
+        for pixel_index, observation in enumerate(image.points2D):
+            point = model.points3D[observation.point3D_id]
+            np.testing.assert_allclose(observation.xy, expected_xy[pixel_index])
+            np.testing.assert_allclose(
+                point.xyz, points[index].reshape(-1, 3)[pixel_index]
+            )
+            assert point.error < 1e-8
 
 
 @pytest.mark.parametrize(("cap", "expected"), [(0, 0), (6, 4), (2, 2)])

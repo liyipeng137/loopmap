@@ -17,7 +17,7 @@ To install from a prebuilt wheel instead:
 python -m pip install ./dist/loopmap-1.0.0-py3-none-any.whl
 ```
 
-Both install the Python API and the `loopmap-demo`, `loopmap-infer`, `loopmap-export-colmap`, and `loopmap-benchmark-memory` commands. The Gradio and SLAM launch scripts (`demo/demo_gradio.py`, `demo/demo_slam.py`) require a repository checkout or extracted source distribution. Without activating the environment, prefix commands with `micromamba run -n loopmap`.
+Both install the Python API and the `loopmap-demo`, `loopmap-infer`, `loopmap-infer-highres`, `loopmap-export-colmap`, and `loopmap-benchmark-memory` commands. The Gradio and SLAM launch scripts (`demo/demo_gradio.py`, `demo/demo_slam.py`) require a repository checkout or extracted source distribution. Without activating the environment, prefix commands with `micromamba run -n loopmap`.
 
 ## CPU and Offline Use
 
