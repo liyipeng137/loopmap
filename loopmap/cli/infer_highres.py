@@ -62,9 +62,14 @@ def main() -> None:
         help="point cloud cap",
     )
     parser.add_argument(
+        "--memory-efficient",
+        action="store_true",
+        help="chunk inference and keep cached tensors on the device",
+    )
+    parser.add_argument(
         "--offload",
         action="store_true",
-        help="chunk CUDA inference and offload to host memory",
+        help="chunk CUDA inference and offload cached tensors to host memory",
     )
     parser.add_argument(
         "--device", default="cuda" if torch.cuda.is_available() else "cpu"
@@ -74,6 +79,10 @@ def main() -> None:
     output = args.output.expanduser()
     try:
         validate_device(args.device)
+        if args.offload and args.memory_efficient:
+            raise ValueError(
+                "choose only one of --memory-efficient and --offload"
+            )
         if args.offload and torch.device(args.device).type != "cuda":
             raise ValueError("--offload requires a CUDA device")
         if output.is_symlink():
@@ -125,9 +134,10 @@ def main() -> None:
             mapper = LoopMapper.from_pretrained(device=args.device)
         else:
             mapper = LoopMapper.from_checkpoint(checkpoint, device=args.device)
-        if args.offload:
+        if args.offload or args.memory_efficient:
             mapper.model.memory_efficient_inference = MemoryEfficientInference(
-                chunk_tokens=32768, host_offload_above_patches=0
+                chunk_tokens=32768,
+                host_offload_above_patches=0 if args.offload else None,
             )
         if args.steps is None:
             reconstruction = mapper.loop(sequence.images).primary
