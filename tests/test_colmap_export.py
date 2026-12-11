@@ -9,7 +9,7 @@
 - Binary export includes matching images, poses and bounded source tracks.
 - COLMAP reads the model and projects the exported observations correctly.
 - Source-resolution export writes oriented JPEGs and lifts cameras and tracks.
-- The point cap redistributes spare quotas, including points-only and zero caps.
+- The point cap redistributes spare quotas and allows camera-only export.
 - Non-rigid transforms and unsupported intrinsics are rejected.
 - Extreme coordinates that overflow reprojection error are skipped.
 """
@@ -197,6 +197,8 @@ def test_colmap_redistributes_unused_budget(
     tmp_path, colmap_data, cap, expected
 ):
     colmap_data["keep_mask"][1] = False
+    if cap == 0:
+        colmap_data["points"] = None
     output = tmp_path / "scene.zip"
     write_colmap_zip(output, **{**colmap_data, "max_points": cap})
     with ZipFile(output) as archive:

@@ -83,6 +83,8 @@ For HEIC or HEIF input, install the optional decoder with `python -m pip install
 
 `--checkpoint` loads local weights without contacting Hugging Face. Omit it to use `facebook/loopmap` from the Hub. `--offload` is optional for CUDA inference, and the default stopping rule is adaptive. In a checkout, the same command is available as `python -m loopmap.cli.infer_highres`. For PERF-GS, select the output directory as `--scene` and pass `--downsample 1` to train at the exported resolution.
 
+For Kiri-GS, install the TSDF extra with `python -m pip install ".[tsdf]"` and add `--tsdf-init --tsdf-max-points 200000`. This fuses the in-memory inference depth and RGB with Open3D 0.19.0, keeps the three largest mesh components by triangle count, and writes pure TSDF seeds to `sparse/0/points3D.ply`. The PLY and exported cameras share a world frame. If a downstream stage applies Manhattan alignment or another scene transform, apply the same transform to the PLY before training.
+
 ## Offline keyframe SLAM
 
 LoopMap performs offline reconstruction on uniformly strided keyframes and interpolates a trajectory for the remaining frames (only keyframes have reconstructed depth). See [SLAM timing, budgets, and exports](../docs/slam.md) for endpoint-aware stride rules, budget overrides, and video timestamp handling.

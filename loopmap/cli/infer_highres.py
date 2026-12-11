@@ -68,6 +68,17 @@ def main() -> None:
         help="point cloud cap",
     )
     parser.add_argument(
+        "--tsdf-init",
+        action="store_true",
+        help="export TSDF initialization to sparse/0/points3D.ply",
+    )
+    parser.add_argument(
+        "--tsdf-max-points",
+        type=positive_int,
+        default=200_000,
+        help="TSDF point cloud cap with --tsdf-init (default: 200000)",
+    )
+    parser.add_argument(
         "--memory-efficient",
         action="store_true",
         help="chunk inference and keep cached tensors on the device",
@@ -94,6 +105,8 @@ def main() -> None:
         if output.is_symlink():
             raise ValueError(f"output must be a real directory: {output}")
         empty_output_directory(output)
+        if args.tsdf_init:
+            from loopmap.utils.tsdf import write_tsdf_ply
 
         checkpoint = args.checkpoint
         if checkpoint is not None:
@@ -156,22 +169,35 @@ def main() -> None:
         if reconstruction is None:
             raise RuntimeError("LoopMap did not decode a reconstruction")
 
+        camera_to_world = reconstruction.camera_to_world.cpu().numpy()
+        intrinsics = reconstruction.intrinsics.cpu().numpy()
+        inference_images = sequence.images.numpy()
+        points = None if args.tsdf_init else reconstruction.points.cpu().numpy()
         output.parent.mkdir(parents=True, exist_ok=True)
         with TemporaryDirectory(dir=output.parent) as temporary:
             staging = Path(temporary)
             archive = staging / "scene.zip"
             write_colmap_zip(
                 archive,
-                camera_to_world=reconstruction.camera_to_world.cpu().numpy(),
-                intrinsics=reconstruction.intrinsics.cpu().numpy(),
-                points=reconstruction.points.cpu().numpy(),
-                images=sequence.images.numpy(),
+                camera_to_world=camera_to_world,
+                intrinsics=intrinsics,
+                points=points,
+                images=inference_images,
                 source_images=paths,
-                max_points=args.max_points,
+                max_points=0 if args.tsdf_init else args.max_points,
             )
             scene = staging / "scene"
             with ZipFile(archive) as bundle:
                 bundle.extractall(scene)
+            if args.tsdf_init:
+                tsdf_count = write_tsdf_ply(
+                    scene / "sparse/0/points3D.ply",
+                    images=inference_images,
+                    depth=reconstruction.depth.cpu().numpy(),
+                    intrinsics=intrinsics,
+                    camera_to_world=camera_to_world,
+                    max_points=args.tsdf_max_points,
+                )
             empty_output_directory(output)
             if output.exists():
                 output.rmdir()
@@ -180,6 +206,10 @@ def main() -> None:
         parser.error(str(error))
 
     print(f"{reconstruction.refinement_steps} refinement passes -> {output}")
+    if args.tsdf_init:
+        print(
+            f"{tsdf_count:,} TSDF points -> {output / 'sparse/0/points3D.ply'}"
+        )
 
 
 if __name__ == "__main__":

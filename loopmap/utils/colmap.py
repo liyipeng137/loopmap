@@ -108,7 +108,7 @@ def write_colmap_zip(
     *,
     camera_to_world: np.ndarray,
     intrinsics: np.ndarray,
-    points: np.ndarray,
+    points: np.ndarray | None,
     images: np.ndarray,
     max_points: int = 100_000,
     keep_mask: np.ndarray | None = None,
@@ -119,7 +119,9 @@ def write_colmap_zip(
     """Write a ZIP with ``sparse/0/*.bin`` and the corresponding images.
 
     ``images`` is normalized RGB (V, 3, H, W), ``points`` is (V, H, W, 3),
-    ``camera_to_world`` is (V, 4, 4), and ``intrinsics`` is (V, 3, 3). The
+    ``camera_to_world`` is (V, 4, 4), and ``intrinsics`` is (V, 3, 3).
+    Set ``points=None`` with ``max_points=0`` to export images and cameras
+    without copying world points to the host. The
     optional boolean ``keep_mask`` selects pixels in (V, H, W). Poses must
     be rigid SE(3) transforms and intrinsics standard zero-skew pinhole K.
     World poses and scale are preserved. If ``source_images`` is supplied,
@@ -139,7 +141,7 @@ def write_colmap_zip(
         raise ValueError("expected at least one nonempty image")
     if source_images is not None and len(source_images) != views:
         raise ValueError("expected one source image per view")
-    if points.shape != (views, height, width, 3):
+    if points is not None and points.shape != (views, height, width, 3):
         raise ValueError("points must match the images")
     if keep_mask is not None and (
         keep_mask.shape != (views, height, width) or keep_mask.dtype != np.bool_
@@ -166,6 +168,8 @@ def write_colmap_zip(
     max_points = operator.index(max_points)
     if max_points < 0:
         raise ValueError("max_points must be nonnegative")
+    if max_points and points is None:
+        raise ValueError("points are required when max_points is positive")
 
     # COLMAP writes a world-to-camera quaternion in (w, x, y, z) order.
     rotation = camera_to_world[:, :3, :3].transpose(0, 2, 1).astype(np.float64)
@@ -316,11 +320,11 @@ def write_colmap_zip(
                 )
                 image_records.write(name.encode("ascii") + b"\0")
 
-                xyz = points[index].reshape(-1, 3)
                 budget = quotas[index]
                 if not budget:
                     image_records.write(struct.pack("<Q", 0))
                     continue
+                xyz = points[index].reshape(-1, 3)
                 selected = np.flatnonzero(
                     np.unpackbits(masks[index], count=height * width)
                 )
