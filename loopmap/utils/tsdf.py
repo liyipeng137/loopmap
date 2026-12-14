@@ -102,8 +102,8 @@ def write_tsdf_frames(
         raise RuntimeError("TSDF fusion produced no colored surface")
     labels, counts, _ = mesh.cluster_connected_triangles()
     counts = np.asarray(counts)
-    # keep the largest 3 components
-    keep = np.argsort(-counts, kind="stable")[:3]
+    # keep the largest 5 components
+    keep = np.argsort(-counts, kind="stable")[:5]
     mesh.remove_triangles_by_mask(~np.isin(np.asarray(labels), keep))
     mesh.remove_unreferenced_vertices()
     vertex_count = len(mesh.vertices)
