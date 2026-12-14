@@ -74,6 +74,13 @@ python -m pip install .
 
 Add `.[demo]` for the Gradio app, or `.[dev,colmap-test]` for development and tests. See [docs/installation.md](docs/installation.md) for wheel installs, offline wheelhouses, CPU/local-asset options, and release checks.
 
+On supported NVIDIA GPUs, build [SageAttention2++](docs/installation.md#sageattention2) in the same environment. LoopMap uses it automatically for long global attention in plain, chunked and host-offloaded inference. CPU and unsupported configurations use PyTorch SDPA.
+
+```bash
+git submodule update --init -- third_party/SageAttention
+python -m pip install --no-build-isolation ./third_party/SageAttention
+```
+
 For optional [EPO-LM refinement](demo/README.md#optional-epo-lm-refinement) with `loopmap-infer-highres`, install the pinned submodule from the LoopMap checkout in the same environment.
 
 ```bash

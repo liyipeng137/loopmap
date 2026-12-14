@@ -5,12 +5,38 @@
 # LICENSE file in the root directory of this source tree.
 
 import math
+import warnings
+from functools import cache, partial
 
 import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
 from .utils import cat_keep_shapes, uncat_with_shapes
+
+
+@cache
+def _sage_attention(device: torch.device):
+    """Resolve the public SageAttention2++ kernel once per supported GPU."""
+    capability = torch.cuda.get_device_capability(device)
+    if capability not in ((8, 9), (12, 0), (12, 1)):
+        return None
+    try:
+        from sageattention import sageattn_qk_int8_pv_fp8_cuda
+    except (ImportError, OSError) as error:
+        warnings.warn(
+            f"SageAttention2++ unavailable ({error}). Using PyTorch SDPA. "
+            "See docs/installation.md to build third_party/SageAttention.",
+            stacklevel=2,
+        )
+        return None
+    return partial(
+        sageattn_qk_int8_pv_fp8_cuda,
+        tensor_layout="HND",
+        is_causal=False,
+        qk_quant_gran="per_thread" if capability == (8, 9) else "per_warp",
+        pv_accum_dtype="fp32+fp16",
+    )
 
 
 # RoPE-related functions:
@@ -62,6 +88,7 @@ class SelfAttention(nn.Module):
     ) -> None:
         super().__init__()
         self.num_heads = num_heads
+        self.is_global = False
         head_dim = dim // num_heads
         self.scale = head_dim**-0.5
         # VGGT-Omega change: the aggregator checkpoint was trained with Q/K
@@ -156,11 +183,28 @@ class SelfAttention(nn.Module):
             k = self.k_norm(k)
         if rope is not None:
             q, k = self.apply_rope(q, k, rope)
-        x = F.scaled_dot_product_attention(
-            q, k, v, dropout_p=self.attn_drop.p if self.training else 0.0
-        )
+        x = self.attend(q, k, v)
         x = x.transpose(1, 2)
         return x.reshape([B, N, C])
+
+    def attend(self, q: Tensor, k: Tensor, v: Tensor) -> Tensor:
+        """Use the full key length to select one backend for all Q chunks."""
+        if (
+            self.is_global
+            and not self.training
+            and not torch.is_grad_enabled()
+            and v.is_cuda
+            and v.dtype in (torch.float16, torch.bfloat16)
+            and v.shape[-1] in (64, 128)
+            and k.shape[-2] > 8192
+        ):
+            sage = _sage_attention(v.device)
+            if sage is not None:
+                # Q/K LayerNorm can return FP32 under CUDA autocast.
+                return sage(q.to(v.dtype), k.to(v.dtype), v)
+        return F.scaled_dot_product_attention(
+            q, k, v, dropout_p=self.attn_drop.p if self.training else 0.0
+        )
 
 
 class CausalSelfAttention(nn.Module):

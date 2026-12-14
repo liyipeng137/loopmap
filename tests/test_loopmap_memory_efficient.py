@@ -21,6 +21,8 @@
 #   encodes and fuses every row without exceeding the shared frame budget.
 # - test_cuda_schedule_small_tail_matches_with_tolerance: tail kernels can
 #   differ on CUDA; compare both retained streams against the plain block.
+# - test_cuda_global_attention_dispatch: both schedules use the same long-key
+#   backend even for the last short query chunk, with matching Q/K/V dtypes.
 # - test_cuda_schedule_is_bitwise: on CUDA under bf16 autocast and TF32
 #   (benchmark precision), at the production widths (1024 dims, 64-dim heads;
 #   tiny heads pick size-dependent attention kernels), chunked and
@@ -41,6 +43,7 @@ from loopmap.models.memory_efficient_inference import (
     aggregate_tokens_memory_efficient,
     encode_images_memory_efficient,
     refine_latent_memory_efficient,
+    run_global_block_chunked,
 )
 
 # Tokens per frame of the small model on 64 x 96 images: 17 camera/register
@@ -296,6 +299,39 @@ def test_encoding_and_fusion_respect_batch_wide_frame_budget() -> None:
     for counts in (encoder_rows, fusion_rows):
         assert max(counts) <= config.chunk_tokens
         assert sum(counts) == batch * frames * _TOKENS_PER_FRAME
+
+
+@pytest.mark.cuda
+@torch.no_grad()
+def test_cuda_global_attention_dispatch(monkeypatch):
+    _skip_if_no_cuda()
+    from loopmap.models.layers import attention
+
+    calls = []
+
+    def sage(q, k, v):
+        assert q.dtype == k.dtype == v.dtype == torch.bfloat16
+        calls.append((q.shape[2], k.shape[2]))
+        return torch.zeros_like(q)
+
+    monkeypatch.setattr(attention, "_sage_attention", lambda device: sage)
+    aggregator = (
+        Aggregator(
+            embed_dim=128,
+            num_heads=2,
+            depth=1,
+            register_attention_block_indices=(),
+            cached_layer_indices=(0,),
+        )
+        .cuda()
+        .eval()
+    )
+    block = aggregator.inter_frame_blocks[0]
+    tokens = torch.randn(1, 8200, 128, device="cuda")
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        block(tokens, None)
+        run_global_block_chunked(block, tokens, 8192)
+    assert calls == [(8200, 8200), (8192, 8200), (8, 8200)]
 
 
 @pytest.mark.cuda

@@ -44,7 +44,6 @@ from dataclasses import dataclass, fields
 from typing import Any, Literal
 
 import torch
-import torch.nn.functional as F
 from torch import nn
 
 from .sequence_parallel_inference import SequenceParallelInference
@@ -291,7 +290,7 @@ def run_global_block_chunked(
     for chunk in chunks:
         chunk_input = tokens[:, chunk]
         query, _, _ = project(chunk_input)
-        attended = F.scaled_dot_product_attention(query, keys, values)
+        attended = attention.attend(query, keys, values)
         attended = attended.transpose(1, 2).reshape(
             batch_size, chunk_input.shape[1], embed_dim
         )

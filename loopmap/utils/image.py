@@ -4,9 +4,32 @@
 # This source code is licensed under the license found in the
 # LICENSE file in the root directory of this source tree.
 
-"""Apply the same image orientation for inference and COLMAP export."""
+"""Image processing shared by inference and COLMAP export."""
+
+import os
+from concurrent.futures import ThreadPoolExecutor
 
 from PIL import Image, ImageOps
+
+
+def map_images(process, items):
+    """Preserve view order and bound the number of full-resolution decodes."""
+    workers = min(8, os.cpu_count() or 1, len(items))
+    if workers <= 1:
+        return list(map(process, items))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        return list(pool.map(process, items))
+
+
+def save_jpeg(image: Image.Image, destination) -> None:
+    """Encode the oriented pixels without reattaching EXIF rotation."""
+    image.save(
+        destination,
+        format="JPEG",
+        quality=95,
+        subsampling=0,
+        icc_profile=image.info.get("icc_profile"),
+    )
 
 
 def oriented_rgb(source: Image.Image) -> tuple[Image.Image, int]:

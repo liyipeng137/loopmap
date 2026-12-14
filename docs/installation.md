@@ -19,6 +19,22 @@ python -m pip install ./dist/loopmap-1.0.0-py3-none-any.whl
 
 Both install the Python API and the `loopmap-demo`, `loopmap-infer`, `loopmap-infer-highres`, `loopmap-export-colmap`, and `loopmap-benchmark-memory` commands. The Gradio and SLAM launch scripts (`demo/demo_gradio.py`, `demo/demo_slam.py`) require a repository checkout or extracted source distribution. Without activating the environment, prefix commands with `micromamba run -n loopmap`.
 
+## SageAttention2++
+
+LoopMap uses the public `sageattn_qk_int8_pv_fp8_cuda` API from the independent [SageAttention submodule](https://github.com/thu-ml/SageAttention). Build it from the LoopMap checkout after installing CUDA PyTorch and Triton. Use a matching CUDA toolkit with `nvcc` (12.8 or newer), a C++ compiler and Ninja. The following example targets an RTX 4090. Omit `TORCH_CUDA_ARCH_LIST` to build for the visible GPUs instead.
+
+```bash
+git submodule update --init -- third_party/SageAttention
+python -m pip install ninja packaging setuptools wheel
+TORCH_CUDA_ARCH_LIST=8.9 EXT_PARALLEL=2 MAX_JOBS=3 NVCC_APPEND_FLAGS="--threads=2" \
+    python -m pip install --no-build-isolation ./third_party/SageAttention
+python -c "from sageattention import sageattn_qk_int8_pv_fp8_cuda"
+```
+
+The CUDA extension is independent of EPO's nested SageAttention checkout. Rebuild it after changing the pinned revision, PyTorch ABI or target architecture. No CLI switch is needed. On SM 8.9, 12.0 and 12.1, inference without gradients uses SageAttention2++ for global attention with more than 8,192 keys, FP16 or BF16 values, and head dimension 64 or 128. Plain and chunked inference use the same rule, including the last short query chunk. If the extension cannot be imported, LoopMap warns once per eligible device and uses PyTorch SDPA. Other attention layers, training and CPU inference keep SDPA.
+
+INT8 Q/K and FP8 value quantization can change predictions and adaptive stopping. For representative timings, run the intended image sequence once to warm the kernel cache. A run with `--from-loopmap` skips the network and only warms EPO.
+
 ## Optional EPO-LM refinement
 
 LoopMap pins the [EPO fork](https://github.com/liyipeng137/epo.git) at `third_party/epo`. After installing LoopMap, run these commands from the root of the Git checkout in the same environment. Use matching PyTorch and torchvision builds for your CUDA installation.

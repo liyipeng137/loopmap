@@ -72,12 +72,11 @@ class Aggregator(nn.Module):
                     f"index {idx}"
                 )
             self.inter_frame_attention_types[idx] = "register"
-        self.inter_frame_blocks = nn.ModuleList(
-            [
-                SelfAttentionBlock(**block_kwargs)
-                for _ in self.inter_frame_attention_types
-            ]
-        )
+        self.inter_frame_blocks = nn.ModuleList()
+        for attention_type in self.inter_frame_attention_types:
+            block = SelfAttentionBlock(**block_kwargs)
+            block.attn.is_global = attention_type == "global"
+            self.inter_frame_blocks.append(block)
 
         self.depth = depth
         self.cached_layer_indices = set(cached_layer_indices)

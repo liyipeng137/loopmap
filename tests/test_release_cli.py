@@ -10,6 +10,7 @@
 - Video capture is released on decoder and frame-write errors.
 - Tiny CPU inference writes usable NPZ/PLY and converts to a COLMAP bundle.
 - High-resolution inference passes through adaptive and fixed iteration limits.
+- Parallel HEIC export decodes each file once and keeps RGB and view order.
 - EPO reuse skips the network and pairs exported filenames with raw Z-depth.
 - PLY filtering skips nonfinite samples and handles an empty result.
 - Sky segmentation handles constant/invalid responses and local model paths.
@@ -287,6 +288,55 @@ def test_highres_loop_limits(
     assert loop.call_count == 1
     assert loop.call_args.kwargs == loop_kwargs
     assert (output / "sparse/0/cameras.bin").is_file()
+
+
+def test_highres_heic_single_decode(tmp_path, monkeypatch, tiny_model):
+    heif = pytest.importorskip("pillow_heif", minversion="1.8")
+    heif.register_heif_opener()
+    images = tmp_path / "frames"
+    images.mkdir()
+    for name, value in (("c", 210), ("a", 30), ("b", 120)):
+        source = Image.new("RGB", (64, 32), (value,) * 3)
+        exif = source.getexif()
+        exif[274] = 6
+        source.save(images / f"{name}.heic", exif=exif.tobytes())
+
+    opened = []
+    original_open = Image.open
+
+    def track_open(path, *args, **kwargs):
+        if isinstance(path, Path) and path.suffix == ".heic":
+            opened.append(path.name)
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Image, "open", track_open)
+    mapper = LoopMapper(tiny_model, "cpu")
+    monkeypatch.setattr(LoopMapper, "from_pretrained", lambda **kw: mapper)
+    loop = Mock(wraps=mapper.loop)
+    monkeypatch.setattr(mapper, "loop", loop)
+    output = tmp_path / "scene"
+    _run(
+        infer_highres,
+        monkeypatch,
+        "--images",
+        images,
+        "--output",
+        output,
+        "--long-side",
+        32,
+        "--steps",
+        1,
+        "--device",
+        "cpu",
+    )
+    assert sorted(opened) == ["a.heic", "b.heic", "c.heic"]
+    inputs = loop.call_args.args[0]
+    assert inputs.shape == (3, 3, 32, 16)
+    for i, value in enumerate([30, 120, 210]):
+        assert abs(inputs[i].mean().item() * 255 - value) < 5
+        with Image.open(output / f"images/frame_{i + 1:06d}.jpg") as view:
+            assert view.size == (32, 64)
+            assert abs(view.getpixel((0, 0))[0] - value) < 5
 
 
 def test_highres_reuse(tmp_path, monkeypatch, tiny_model):

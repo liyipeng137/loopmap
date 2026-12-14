@@ -20,7 +20,7 @@ import numpy as np
 from PIL import Image
 from scipy.spatial.transform import Rotation
 
-from loopmap.utils.image import oriented_rgb
+from loopmap.utils.image import oriented_rgb, save_jpeg
 
 _IMAGE_POINT = np.dtype([("xy", "<f8", (2,)), ("id", "<u8")])
 # Each 3D point is unprojected from one pixel; store its one known observation.
@@ -260,15 +260,7 @@ def write_colmap_zip(
                         if source_images is None:
                             export_image.save(encoded, format="PNG")
                         else:
-                            export_image.save(
-                                encoded,
-                                format="JPEG",
-                                quality=95,
-                                subsampling=0,
-                                icc_profile=export_image.info.get(
-                                    "icc_profile"
-                                ),
-                            )
+                            save_jpeg(export_image, encoded)
                         out.writestr(
                             f"images/{name}", encoded.getvalue(), ZIP_STORED
                         )

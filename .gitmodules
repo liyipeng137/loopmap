@@ -1,3 +1,6 @@
 [submodule "third_party/epo"]
 	path = third_party/epo
 	url = https://github.com/liyipeng137/epo.git
+[submodule "third_party/SageAttention"]
+	path = third_party/SageAttention
+	url = https://github.com/thu-ml/SageAttention.git

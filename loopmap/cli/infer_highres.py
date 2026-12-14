@@ -103,7 +103,7 @@ def main() -> None:
         "--epo-camera-model",
         choices=("SIMPLE_PINHOLE", "RADIAL"),
         help="fit SIMPLE_PINHOLE (default) or fit RADIAL and export "
-        "undistorted PINHOLE images and depths",
+        "undistorted PINHOLE images and depths with COLMAP's automatic crop",
     )
     epo.add_argument(
         "--epo-anneal", type=int, help="annealing stages (default: 2)"
@@ -239,7 +239,13 @@ def _infer(args: argparse.Namespace, scene: Path, initial: Path) -> None:
             raise ValueError(f"checkpoint is not a regular file: {checkpoint}")
 
     paths = image_paths(args.images.expanduser(), extra_suffixes=_HEIF_SUFFIXES)
-    if any(path.suffix.lower() in _HEIF_SUFFIXES for path in paths):
+    source_jpegs = [
+        scene.parent / f"source_{index:06d}.jpg"
+        if path.suffix.lower() in _HEIF_SUFFIXES
+        else None
+        for index, path in enumerate(paths)
+    ]
+    if any(source_jpegs):
         try:
             from pillow_heif import register_heif_opener
         except ImportError as error:
@@ -247,8 +253,10 @@ def _infer(args: argparse.Namespace, scene: Path, initial: Path) -> None:
                 "HEIC/HEIF requires pillow-heif. "
                 'Run python -m pip install "pillow-heif>=1.8"'
             ) from error
-        register_heif_opener()
-    sequence = load_image_sequence(paths, long_side=args.long_side or 512)
+        register_heif_opener(decode_threads=1)
+    sequence = load_image_sequence(
+        paths, long_side=args.long_side or 512, source_jpegs=source_jpegs
+    )
     source_h, source_w = sequence.transforms[0].source_hw
     low_h, low_w = sequence.transforms[0].inference_hw
     if any(t.source_hw != (source_h, source_w) for t in sequence.transforms):
@@ -265,7 +273,7 @@ def _infer(args: argparse.Namespace, scene: Path, initial: Path) -> None:
 
     print(
         f"{len(paths)} images: {low_w}x{low_h} inference, "
-        f"{source_w}x{source_h} output"
+        f"{source_w}x{source_h} source"
     )
     if checkpoint is None:
         mapper = LoopMapper.from_pretrained(device=args.device)
@@ -299,7 +307,9 @@ def _infer(args: argparse.Namespace, scene: Path, initial: Path) -> None:
         intrinsics=intrinsics,
         points=points,
         images=inference_images,
-        source_images=paths,
+        source_images=[
+            jpeg or path for jpeg, path in zip(source_jpegs, paths, strict=True)
+        ],
         max_points=args.max_points if save_points else 0,
     )
     with ZipFile(archive) as bundle:

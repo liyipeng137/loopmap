@@ -13,6 +13,8 @@ import numpy as np
 import torch
 from PIL import Image
 
+from loopmap.utils.image import map_images, save_jpeg
+
 try:
     import pycolmap
     from epo import EPOLM
@@ -41,19 +43,21 @@ def _grid_intrinsics(camera, size_hw):
 
 
 def _undistort(model, images: Path, output: Path, depths):
-    """Rectify the shared RADIAL camera, full-size JPEGs and fine-grid Z."""
+    """Rectify RGB and fine-grid Z to COLMAP's shared pinhole field of view."""
     camera = next(iter(model.cameras.values()))
-    options = pycolmap.UndistortCameraOptions(min_scale=1.0, max_scale=1.0)
+    options = pycolmap.UndistortCameraOptions()
     pinhole = pycolmap.undistort_camera(options, camera)
     k1, k2 = camera.params[3:5]
 
-    def remap_grid(size_hw):
-        height, width = size_hw
+    def remap_grid(source_hw):
+        # Apply the same crop at each resolution, rounding each axis once.
+        height = max(1, round(source_hw[0] * pinhole.height / camera.height))
+        width = max(1, round(source_hw[1] * pinhole.width / camera.width))
         return cv2.initUndistortRectifyMap(
-            _grid_intrinsics(camera, size_hw),
+            _grid_intrinsics(camera, source_hw),
             np.array([k1, k2, 0.0, 0.0]),
             None,
-            _grid_intrinsics(pinhole, size_hw),
+            _grid_intrinsics(pinhole, (height, width)),
             (width, height),
             cv2.CV_32FC1,
         )
@@ -63,26 +67,27 @@ def _undistort(model, images: Path, output: Path, depths):
     full = remap_grid(full_hw)
     fine = full if fine_hw == full_hw else remap_grid(fine_hw)
     output.mkdir()
-    for image in model.images.values():
-        with Image.open(images / image.name) as source:
+
+    def rectify(name: str) -> None:
+        with Image.open(images / name) as source:
             color = cv2.remap(np.asarray(source), *full, cv2.INTER_LINEAR)
-            Image.fromarray(color).save(
-                output / image.name,
-                quality=95,
-                subsampling=0,
-                icc_profile=source.info.get("icc_profile"),
-            )
+            image = Image.fromarray(color)
+            image.info["icc_profile"] = source.info.get("icc_profile")
+            save_jpeg(image, output / name)
         # The optical axis stays fixed. Resample Z without mixing surfaces.
-        entry = depths[Path(image.name).stem]
+        entry = depths[Path(name).stem]
         z = cv2.remap(entry["depth"].numpy(), *fine, cv2.INTER_NEAREST)
         entry["depth"] = torch.from_numpy(z)
         if "edges" in entry:
             edges = entry["edges"].numpy().astype(np.uint8)
             mask = cv2.remap(edges, *fine, cv2.INTER_NEAREST)
-            entry["edges"] = torch.from_numpy(mask).bool()
+            entry["edges"] = torch.from_numpy(mask.astype(bool))
 
+    map_images(rectify, [image.name for image in model.images.values()])
     # Preserve the registered camera ID, rig, poses and world points.
     camera.model = pinhole.model
+    camera.width = pinhole.width
+    camera.height = pinhole.height
     camera.params = pinhole.params
 
 
@@ -156,7 +161,12 @@ def refine_scene(
     if radial:
         _undistort(model, images, scene / "images", depths)
         torch.save(depths, depth_path)
-        print("Exported undistorted PINHOLE images and depth")
+        camera = next(iter(model.cameras.values()))
+        height, width = next(iter(depths.values()))["depth"].shape
+        print(
+            "Exported undistorted PINHOLE images at "
+            f"{camera.width}x{camera.height} and depth at {width}x{height}"
+        )
 
     ply = sparse / "points3D.ply"
     if tsdf_max_points is None:

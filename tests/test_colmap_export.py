@@ -13,7 +13,7 @@
 - The point cap redistributes spare quotas and allows camera-only export.
 - Non-rigid transforms and unsupported intrinsics are rejected.
 - Extreme coordinates that overflow reprojection error are skipped.
-- EPO radial export maps depth and edge masks onto the fine pinhole grid.
+- EPO uses COLMAP's crop for RGB, depth, edge masks and TSDF intrinsics.
 """
 
 import io
@@ -314,7 +314,7 @@ def test_epo_undistort_fine_grid(tmp_path):
     pytest.importorskip("epo")
     import torch
 
-    from loopmap.utils.epo_refine import _undistort
+    from loopmap.utils.epo_refine import _tsdf_frames, _undistort
 
     raw = pycolmap.Camera(
         camera_id=7,
@@ -337,27 +337,38 @@ def test_epo_undistort_fine_grid(tmp_path):
             "edges": torch.from_numpy(z % 3 == 0),
         }
     }
+    target = pycolmap.undistort_camera(pycolmap.UndistortCameraOptions(), raw)
     _undistort(model, tmp_path, tmp_path / "out", depths)
     pinhole = model.cameras[7]
     assert pinhole.model.name == "PINHOLE"
+    assert (pinhole.width, pinhole.height) == (target.width, target.height)
+    np.testing.assert_allclose(pinhole.params, target.params)
     with Image.open(tmp_path / "out/a.jpg") as result:
-        assert result.size == (80, 60)
-        assert result.getpixel((0, 0))[0] < 10
+        assert result.size == (target.width, target.height)
+        assert np.asarray(result).min() > 240
 
     # Check the remap independently by projecting the output rays into RADIAL.
-    scale = np.array([80 / w, 60 / h])
-    y, x = np.indices((h, w))
+    out_h = round(h * target.height / raw.height)
+    out_w = round(w * target.width / raw.width)
+    source_scale = np.array([raw.width / w, raw.height / h])
+    target_scale = np.array([target.width / out_w, target.height / out_h])
+    y, x = np.indices((out_h, out_w))
     pixels = np.column_stack((x.ravel(), y.ravel())) + 0.5
-    rays = pinhole.cam_from_img(pixels * scale)
-    uv = raw.img_from_cam(np.column_stack((rays, np.ones(h * w)))) / scale
+    rays = target.cam_from_img(pixels * target_scale)
+    uv = raw.img_from_cam(np.column_stack((rays, np.ones(len(rays)))))
+    uv /= source_scale
     u, v = np.floor(uv).astype(int).T
-    valid = (u >= 0) & (u < w) & (v >= 0) & (v < h)
-    expected = np.zeros(h * w, dtype=np.float32)
-    expected[valid] = z[v[valid], u[valid]]
-    np.testing.assert_array_equal(
-        depths["a"]["depth"].numpy().ravel(), expected
-    )
+    assert ((u >= 0) & (u < w) & (v >= 0) & (v < h)).all()
+    expected = z[v, u].reshape(out_h, out_w)
+    np.testing.assert_array_equal(depths["a"]["depth"].numpy(), expected)
     assert depths["a"]["edges"].dtype == torch.bool
     np.testing.assert_array_equal(
-        depths["a"]["edges"].numpy().ravel(), valid & (expected % 3 == 0)
+        depths["a"]["edges"].numpy(), expected % 3 == 0
     )
+
+    rgb, depth, k, _ = next(_tsdf_frames(model, tmp_path / "out", depths, None))
+    assert rgb.shape[1:] == depth.shape == (out_h, out_w)
+    expected_k = target.calibration_matrix()
+    expected_k[:2] /= target_scale[:, None]
+    expected_k[:2, 2] -= 0.5
+    np.testing.assert_allclose(k, expected_k)
