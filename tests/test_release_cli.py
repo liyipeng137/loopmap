@@ -10,6 +10,7 @@
 - Video capture is released on decoder and frame-write errors.
 - Tiny CPU inference writes usable NPZ/PLY and converts to a COLMAP bundle.
 - High-resolution inference passes through adaptive and fixed iteration limits.
+- EPO reuse skips the network and pairs exported filenames with raw Z-depth.
 - PLY filtering skips nonfinite samples and handles an empty result.
 - Sky segmentation handles constant/invalid responses and local model paths.
 - Mixed-aspect CLI policy, broken symlinks, bad devices, and directory outputs
@@ -26,6 +27,7 @@ from zipfile import ZipFile
 import cv2
 import numpy as np
 import pytest
+import torch
 from PIL import Image
 
 from loopmap.cli import (
@@ -56,6 +58,11 @@ def _run(command, monkeypatch, *args):
         (infer, ["--video-every", "0"], "positive integer"),
         (infer, [], "video file not found"),
         (infer_highres, ["--max-steps", "0"], "positive integer"),
+        (
+            infer_highres,
+            ["--epo-refine", "--tsdf-init", "--epo-depth-refit", "none"],
+            "requires dense depth",
+        ),
         (
             infer_highres,
             ["--steps", "2", "--max-steps", "4"],
@@ -280,6 +287,63 @@ def test_highres_loop_limits(
     assert loop.call_count == 1
     assert loop.call_args.kwargs == loop_kwargs
     assert (output / "sparse/0/cameras.bin").is_file()
+
+
+def test_highres_reuse(tmp_path, monkeypatch, tiny_model):
+    images = tmp_path / "images"
+    images.mkdir()
+    for i in range(3):
+        Image.new("RGB", (32, 32), (i * 50, 0, 0)).save(images / f"{i}.png")
+    mapper = LoopMapper(tiny_model, "cpu")
+    load = Mock(return_value=mapper)
+    monkeypatch.setattr(LoopMapper, "from_pretrained", load)
+    first = tmp_path / "first"
+    _run(
+        infer_highres,
+        monkeypatch,
+        "--images",
+        images,
+        "--output",
+        first,
+        "--long-side",
+        16,
+        "--steps",
+        1,
+        "--keep-initial",
+        "--device",
+        "cpu",
+    )
+    initial = first / "initial"
+    assert (initial / "cameras.bin").is_file()
+    depths = torch.load(initial / "depths.pth", weights_only=True)
+    assert set(depths) == {f"frame_{i:06d}" for i in range(1, 4)}
+    for entry in depths.values():
+        assert set(entry) == {"depth"}  # dummy confidence masks the whole map
+        assert entry["depth"].shape == (16, 16)
+
+    refine = Mock()
+    monkeypatch.setitem(
+        sys.modules, "loopmap.utils.epo_refine", Namespace(refine_scene=refine)
+    )
+    second = tmp_path / "second"
+    _run(
+        infer_highres,
+        monkeypatch,
+        "--from-loopmap",
+        initial,
+        "--output",
+        second,
+        "--epo-fine-size",
+        1920,
+        "--device",
+        "cpu",
+    )
+    load.assert_called_once()
+    refine.assert_called_once()
+    assert refine.call_args.args[0] == initial
+    assert refine.call_args.kwargs["fine_size"] == 1920
+    assert refine.call_args.kwargs["camera_model"] == "SIMPLE_PINHOLE"
+    assert {p.stem for p in (second / "images").iterdir()} == set(depths)
 
 
 def test_colmap_cli_reports_missing_keys(tmp_path, monkeypatch, capsys):

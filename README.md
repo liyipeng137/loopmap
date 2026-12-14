@@ -74,6 +74,15 @@ python -m pip install .
 
 Add `.[demo]` for the Gradio app, or `.[dev,colmap-test]` for development and tests. See [docs/installation.md](docs/installation.md) for wheel installs, offline wheelhouses, CPU/local-asset options, and release checks.
 
+For optional [EPO-LM refinement](demo/README.md#optional-epo-lm-refinement) with `loopmap-infer-highres`, install the pinned submodule from the LoopMap checkout in the same environment.
+
+```bash
+git submodule update --init -- third_party/epo
+python -m pip install -e ./third_party/epo
+```
+
+On CUDA, [warm the Triton cache](docs/installation.md#warm-the-triton-cache) before timing the first production scene.
+
 <a id="checkpoint"></a>
 ## Checkpoint
 

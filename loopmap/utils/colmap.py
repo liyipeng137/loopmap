@@ -17,8 +17,10 @@ from tempfile import TemporaryDirectory
 from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
 
 import numpy as np
-from PIL import Image, ImageOps
+from PIL import Image
 from scipy.spatial.transform import Rotation
+
+from loopmap.utils.image import oriented_rgb
 
 _IMAGE_POINT = np.dtype([("xy", "<f8", (2,)), ("id", "<u8")])
 # Each 3D point is unprojected from one pixel; store its one known observation.
@@ -243,9 +245,7 @@ def write_colmap_zip(
                             out.write(source_path, f"images/{name}", ZIP_STORED)
                             export_image = None
                         else:
-                            export_image = ImageOps.exif_transpose(
-                                source
-                            ).convert("RGB")
+                            export_image, _ = oriented_rgb(source)
                             export_width, export_height = export_image.size
                     if (
                         export_width < width

@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from pathlib import Path
 
 import numpy as np
@@ -47,6 +48,22 @@ def write_tsdf_ply(
         raise ValueError("intrinsics must be (V, 3, 3) and match depth")
     if camera_to_world.shape != (views, 4, 4):
         raise ValueError("camera_to_world must be (V, 4, 4) and match depth")
+
+    world_to_camera = np.linalg.inv(camera_to_world.astype(np.float64))
+    return write_tsdf_frames(
+        path,
+        zip(images, depth, intrinsics, world_to_camera, strict=True),
+        max_points=max_points,
+    )
+
+
+def write_tsdf_frames(
+    path: str | Path,
+    frames: Iterable[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]],
+    *,
+    max_points: int,
+) -> int:
+    """Fuse CHW RGB, Z, integer-center K and world-to-camera per view."""
     if max_points < 1:
         raise ValueError("TSDF needs a positive point count")
 
@@ -55,11 +72,10 @@ def write_tsdf_ply(
         sdf_trunc=0.06,
         color_type=o3d.pipelines.integration.TSDFVolumeColorType.RGB8,
     )
-    world_to_camera = np.linalg.inv(camera_to_world.astype(np.float64))
-    integrated = 0
-    for image, z, k, extrinsic in zip(
-        images, depth, intrinsics, world_to_camera, strict=True
-    ):
+    integrated = views = 0
+    for image, z, k, extrinsic in frames:
+        views += 1
+        height, width = z.shape
         valid = np.isfinite(z) & (z > 0.05) & (z < 50.0)
         if not valid.any():
             continue
@@ -112,6 +128,9 @@ def write_tsdf_ply(
         # Fill the requested initial point budget on the retained surfaces.
         o3d.utility.random.seed(0)
         cloud = mesh.sample_points_uniformly(number_of_points=max_points)
+        # Interpolated colors can overshoot 1 by floating-point roundoff.
+        colors = np.asarray(cloud.colors)
+        np.clip(colors, 0, 1, out=colors)
     count = len(cloud.points)
     if count != max_points:
         raise RuntimeError(

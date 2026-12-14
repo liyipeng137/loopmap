@@ -40,7 +40,7 @@ loopmap-benchmark-memory = "loopmap.cli.benchmark_memory:main"
 demo = ["gradio>=6", "trimesh", "onnxruntime"]
 dev = ["pytest", "pre-commit", "ruff==0.16.10", "trimesh"]
 colmap-test = ["pycolmap>=3.12"]
-heic = ["pillow-heif"]
+heic = ["pillow-heif>=1.8"]
 tsdf = ["open3d==0.19.0"]
 
 [tool.setuptools.dynamic]

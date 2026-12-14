@@ -9,9 +9,11 @@
 - Binary export includes matching images, poses and bounded source tracks.
 - COLMAP reads the model and projects the exported observations correctly.
 - Source-resolution export writes oriented JPEGs and lifts cameras and tracks.
+- HEIC orientation is applied once to the inference grid and exported JPEG.
 - The point cap redistributes spare quotas and allows camera-only export.
 - Non-rigid transforms and unsupported intrinsics are rejected.
 - Extreme coordinates that overflow reprojection error are skipped.
+- EPO radial export maps depth and edge masks onto the fine pinhole grid.
 """
 
 import io
@@ -192,6 +194,51 @@ def test_colmap_source_resolution(tmp_path, colmap_data):
             assert point.error < 1e-8
 
 
+@pytest.mark.parametrize("container_rotation", [False, True])
+def test_heic_orientation(tmp_path, monkeypatch, container_rotation):
+    heif = pytest.importorskip("pillow_heif", minversion="1.8")
+    from loopmap import load_image_sequence
+
+    heif.register_heif_opener()
+    if not container_rotation:
+        # Write an EXIF-only capture by disabling the encoder's irot tag.
+        monkeypatch.setattr(
+            "pillow_heif.as_plugin._get_orientation_for_encoder", lambda _: 1
+        )
+    source = tmp_path / "portrait.heic"
+    image = Image.new("RGB", (96, 64), "black")
+    image.paste("white", (0, 0, 48, 64))
+    exif = image.getexif()
+    exif[274] = 6
+    image.save(source, format="HEIF", exif=exif.tobytes())
+
+    sequence = load_image_sequence([source], long_side=48)
+    assert sequence.transforms[0].exif_orientation == 6
+    assert sequence.transforms[0].source_hw == (96, 64)
+    assert sequence.images.shape == (1, 3, 48, 32)
+    assert sequence.images[0, 0, 4, 16] > 0.9
+    assert sequence.images[0, 0, 44, 16] < 0.1
+
+    archive = tmp_path / "scene.zip"
+    write_colmap_zip(
+        archive,
+        camera_to_world=np.eye(4)[None],
+        intrinsics=np.eye(3)[None],
+        points=None,
+        max_points=0,
+        images=sequence.images.numpy(),
+        source_images=[source],
+    )
+    with ZipFile(archive) as bundle:
+        with Image.open(
+            io.BytesIO(bundle.read("images/frame_000001.jpg"))
+        ) as im:
+            assert im.size == (64, 96)
+            assert im.getexif().get(274, 1) == 1
+            assert im.getpixel((32, 8))[0] > 240
+            assert im.getpixel((32, 88))[0] < 15
+
+
 @pytest.mark.parametrize(("cap", "expected"), [(0, 0), (6, 4), (2, 2)])
 def test_colmap_redistributes_unused_budget(
     tmp_path, colmap_data, cap, expected
@@ -260,3 +307,57 @@ def test_colmap_skips_overflowing_reprojection(tmp_path, colmap_data):
             ),
         )
         assert np.isfinite(records["error"]).all()
+
+
+def test_epo_undistort_fine_grid(tmp_path):
+    pycolmap = pytest.importorskip("pycolmap", minversion="4.0")
+    pytest.importorskip("epo")
+    import torch
+
+    from loopmap.utils.epo_refine import _undistort
+
+    raw = pycolmap.Camera(
+        camera_id=7,
+        model="RADIAL",
+        width=80,
+        height=60,
+        params=[54.0, 39.7, 30.2, 0.33, 0.02],
+    )
+    model = pycolmap.Reconstruction()
+    model.add_camera_with_trivial_rig(raw)
+    image = pycolmap.Image(name="a.jpg", image_id=1, camera_id=7)
+    model.add_image_with_trivial_frame(image, pycolmap.Rigid3d())
+    Image.new("RGB", (80, 60), "white").save(tmp_path / "a.jpg")
+    # The short side is rounded. Each source depth identifies its pixel.
+    h, w = 23, 31
+    z = np.arange(1, h * w + 1, dtype=np.float32).reshape(h, w)
+    depths = {
+        "a": {
+            "depth": torch.from_numpy(z),
+            "edges": torch.from_numpy(z % 3 == 0),
+        }
+    }
+    _undistort(model, tmp_path, tmp_path / "out", depths)
+    pinhole = model.cameras[7]
+    assert pinhole.model.name == "PINHOLE"
+    with Image.open(tmp_path / "out/a.jpg") as result:
+        assert result.size == (80, 60)
+        assert result.getpixel((0, 0))[0] < 10
+
+    # Check the remap independently by projecting the output rays into RADIAL.
+    scale = np.array([80 / w, 60 / h])
+    y, x = np.indices((h, w))
+    pixels = np.column_stack((x.ravel(), y.ravel())) + 0.5
+    rays = pinhole.cam_from_img(pixels * scale)
+    uv = raw.img_from_cam(np.column_stack((rays, np.ones(h * w)))) / scale
+    u, v = np.floor(uv).astype(int).T
+    valid = (u >= 0) & (u < w) & (v >= 0) & (v < h)
+    expected = np.zeros(h * w, dtype=np.float32)
+    expected[valid] = z[v[valid], u[valid]]
+    np.testing.assert_array_equal(
+        depths["a"]["depth"].numpy().ravel(), expected
+    )
+    assert depths["a"]["edges"].dtype == torch.bool
+    np.testing.assert_array_equal(
+        depths["a"]["edges"].numpy().ravel(), valid & (expected % 3 == 0)
+    )

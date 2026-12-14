@@ -54,6 +54,7 @@ from loopmap.models.loopmap import (
 from loopmap.models.memory_efficient_inference import MemoryEfficientInference
 from loopmap.models.sequence_parallel_inference import SequenceParallelInference
 from loopmap.utils.camera import pixel_rays
+from loopmap.utils.image import oriented_rgb
 
 StoppingOptions = AdaptiveStoppingConfig | Mapping[str, Any] | Literal[False]
 ResizePolicy = Literal["strict", "stretch"]
@@ -119,7 +120,7 @@ def load_image_sequence(
     source aspect ratios must match to within 1%; use ``"stretch"`` to
     explicitly allow different ratios. Frame order follows ``paths``.
     """
-    from PIL import Image, ImageOps
+    from PIL import Image
 
     if not paths:
         raise ValueError("no images given")
@@ -130,8 +131,7 @@ def load_image_sequence(
     size_hw = None
     for path in map(Path, paths):
         with Image.open(path) as source:
-            exif_orientation = source.getexif().get(274, 1)
-            image = ImageOps.exif_transpose(source).convert("RGB")
+            image, exif_orientation = oriented_rgb(source)
             if size_hw is None:
                 ratio = image.width / image.height
                 size_hw = inference_size_hw(

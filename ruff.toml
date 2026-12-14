@@ -1,5 +1,6 @@
 # COLMAP's ruff settings (github.com/colmap/colmap, ruff.toml).
 line-length = 80
+extend-exclude = ["third_party/epo"]
 
 [lint]
 select = [
