@@ -42,7 +42,7 @@ LoopMap pins the [EPO fork](https://github.com/liyipeng137/epo.git) at `third_pa
 ```bash
 git submodule update --init -- third_party/epo
 python -m pip install -e ./third_party/epo
-python -c "import epo; from epo import EPOLM; print(epo.__file__)"
+python -c "import epo; from epo.helpers.training_scene import rectify_training_views; print(epo.__file__)"
 ```
 
 The printed path should end in `third_party/epo/src/epo/__init__.py`. LoopMap calls `EPOLM` directly, so you can skip EPO's nested model submodules. Repeat the Git command after updating LoopMap to pick up any change to the pinned revision. The base LoopMap wheel works without EPO.
@@ -62,7 +62,7 @@ mkdir -p "$TRITON_CACHE_DIR"
 warmup_dir=$(mktemp -d)
 for pass in 1 2; do
     time loopmap-infer-highres --from-loopmap scene/initial/ \
-        --device cuda --epo-camera-model RADIAL --epo-fine-size 1024 \
+        --device cuda --epo-fov-mode per_frame --epo-camera-model RADIAL --epo-fine-size 1024 \
         --output "$warmup_dir/pass-$pass"
 done
 ```
@@ -75,7 +75,7 @@ loopmap-infer-highres --images warmup-images/ --checkpoint loopmap.safetensors \
     --keep-initial --output scene/
 ```
 
-Match the camera model, resolution, and other refinement settings to your workload. For the default camera use `SIMPLE_PINHOLE` in place of `RADIAL`. A small scene warms only the kernel variants it exercises. Different input shapes, GPU architectures, kernel code or Triton versions can trigger more compilation. `EPO_KERNELS=torch` bypasses Triton and `TRITON_ALWAYS_COMPILE=1` forces recompilation. See the [high-resolution examples](../demo/README.md#optional-epo-lm-refinement) for the output layout.
+Match the camera model, focal length mode, resolution, and other refinement settings to your workload. Both `--epo-refine` and `--from-loopmap` default to `RADIAL`, `per_frame` and a 1024 px fine grid. A small scene warms only the kernel variants it exercises. Different input shapes, GPU architectures, kernel code or Triton versions can trigger more compilation. `EPO_KERNELS=torch` bypasses Triton and `TRITON_ALWAYS_COMPILE=1` forces recompilation. See the [high-resolution examples](../demo/README.md#optional-epo-lm-refinement) for the output layout.
 
 ## CPU and Offline Use
 

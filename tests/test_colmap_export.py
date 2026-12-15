@@ -13,7 +13,7 @@
 - The point cap redistributes spare quotas and allows camera-only export.
 - Non-rigid transforms and unsupported intrinsics are rejected.
 - Extreme coordinates that overflow reprojection error are skipped.
-- EPO uses COLMAP's crop for RGB, depth, edge masks and TSDF intrinsics.
+- TSDF uses each EPO view's cropped camera scaled to its own depth grid.
 """
 
 import io
@@ -309,66 +309,43 @@ def test_colmap_skips_overflowing_reprojection(tmp_path, colmap_data):
         assert np.isfinite(records["error"]).all()
 
 
-def test_epo_undistort_fine_grid(tmp_path):
+def test_epo_tsdf_per_frame_intrinsics(tmp_path):
     pycolmap = pytest.importorskip("pycolmap", minversion="4.0")
     pytest.importorskip("epo")
     import torch
 
-    from loopmap.utils.epo_refine import _tsdf_frames, _undistort
+    from loopmap.utils.epo_refine import _tsdf_frames, rectify_training_views
 
-    raw = pycolmap.Camera(
-        camera_id=7,
-        model="RADIAL",
-        width=80,
-        height=60,
-        params=[54.0, 39.7, 30.2, 0.33, 0.02],
-    )
     model = pycolmap.Reconstruction()
-    model.add_camera_with_trivial_rig(raw)
-    image = pycolmap.Image(name="a.jpg", image_id=1, camera_id=7)
-    model.add_image_with_trivial_frame(image, pycolmap.Rigid3d())
-    Image.new("RGB", (80, 60), "white").save(tmp_path / "a.jpg")
-    # The short side is rounded. Each source depth identifies its pixel.
-    h, w = 23, 31
-    z = np.arange(1, h * w + 1, dtype=np.float32).reshape(h, w)
-    depths = {
-        "a": {
-            "depth": torch.from_numpy(z),
-            "edges": torch.from_numpy(z % 3 == 0),
-        }
-    }
-    target = pycolmap.undistort_camera(pycolmap.UndistortCameraOptions(), raw)
-    _undistort(model, tmp_path, tmp_path / "out", depths)
-    pinhole = model.cameras[7]
-    assert pinhole.model.name == "PINHOLE"
-    assert (pinhole.width, pinhole.height) == (target.width, target.height)
-    np.testing.assert_allclose(pinhole.params, target.params)
-    with Image.open(tmp_path / "out/a.jpg") as result:
-        assert result.size == (target.width, target.height)
-        assert np.asarray(result).min() > 240
+    depths = {}
+    focals = (330.0, 430.0)
+    for i, focal in enumerate(focals, 1):
+        camera = pycolmap.Camera(
+            camera_id=i,
+            model="RADIAL",
+            width=480,
+            height=360,
+            params=[focal, 239.6, 180.3, 0.02, -0.006],
+        )
+        model.add_camera_with_trivial_rig(camera)
+        image = pycolmap.Image(name=f"{i}.jpg", image_id=i, camera_id=i)
+        model.add_image_with_trivial_frame(image, pycolmap.Rigid3d())
+        Image.new("RGB", (480, 360), "white").save(tmp_path / image.name)
+        depths[str(i)] = {"depth": torch.full((240, 320), float(i))}
 
-    # Check the remap independently by projecting the output rays into RADIAL.
-    out_h = round(h * target.height / raw.height)
-    out_w = round(w * target.width / raw.width)
-    source_scale = np.array([raw.width / w, raw.height / h])
-    target_scale = np.array([target.width / out_w, target.height / out_h])
-    y, x = np.indices((out_h, out_w))
-    pixels = np.column_stack((x.ravel(), y.ravel())) + 0.5
-    rays = target.cam_from_img(pixels * target_scale)
-    uv = raw.img_from_cam(np.column_stack((rays, np.ones(len(rays)))))
-    uv /= source_scale
-    u, v = np.floor(uv).astype(int).T
-    assert ((u >= 0) & (u < w) & (v >= 0) & (v < h)).all()
-    expected = z[v, u].reshape(out_h, out_w)
-    np.testing.assert_array_equal(depths["a"]["depth"].numpy(), expected)
-    assert depths["a"]["edges"].dtype == torch.bool
-    np.testing.assert_array_equal(
-        depths["a"]["edges"].numpy(), expected % 3 == 0
-    )
-
-    rgb, depth, k, _ = next(_tsdf_frames(model, tmp_path / "out", depths, None))
-    assert rgb.shape[1:] == depth.shape == (out_h, out_w)
-    expected_k = target.calibration_matrix()
-    expected_k[:2] /= target_scale[:, None]
-    expected_k[:2, 2] -= 0.5
-    np.testing.assert_allclose(k, expected_k)
+    output = tmp_path / "images"
+    rectify_training_views(model, tmp_path, output, depths)
+    frames = list(_tsdf_frames(model, output, depths, None))
+    assert len(frames) == 2
+    for i, (rgb, z, k, _) in enumerate(frames, 1):
+        with Image.open(output / f"{i}.jpg") as view:
+            assert view.size == (472, 354)
+        assert rgb.shape[1:] == z.shape == (237, 316)
+        assert z[118, 158] == i
+        f = focals[i - 1]
+        # Apply the RGB crop, depth scale and integer pixel centre shift.
+        expected = np.array([[f, 0, 235.6], [0, f, 177.3], [0, 0, 1]])
+        expected[0] *= 316 / 472
+        expected[1] *= 237 / 354
+        expected[:2, 2] -= 0.5
+        np.testing.assert_allclose(k, expected)

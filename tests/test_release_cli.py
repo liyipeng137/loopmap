@@ -11,7 +11,7 @@
 - Tiny CPU inference writes usable NPZ/PLY and converts to a COLMAP bundle.
 - High-resolution inference passes through adaptive and fixed iteration limits.
 - Parallel HEIC export decodes each file once and keeps RGB and view order.
-- EPO reuse skips the network and pairs exported filenames with raw Z-depth.
+- EPO reuse skips the network and forwards the camera, FOV and offload settings.
 - PLY filtering skips nonfinite samples and handles an empty result.
 - Sky segmentation handles constant/invalid responses and local model paths.
 - Mixed-aspect CLI policy, broken symlinks, bad devices, and directory outputs
@@ -59,6 +59,7 @@ def _run(command, monkeypatch, *args):
         (infer, ["--video-every", "0"], "positive integer"),
         (infer, [], "video file not found"),
         (infer_highres, ["--max-steps", "0"], "positive integer"),
+        (infer_highres, ["--epo-fov-mode", "shared"], "EPO options require"),
         (
             infer_highres,
             ["--epo-refine", "--tsdf-init", "--epo-depth-refit", "none"],
@@ -339,7 +340,26 @@ def test_highres_heic_single_decode(tmp_path, monkeypatch, tiny_model):
             assert abs(view.getpixel((0, 0))[0] - value) < 5
 
 
-def test_highres_reuse(tmp_path, monkeypatch, tiny_model):
+@pytest.mark.parametrize("offload", [False, True])
+@pytest.mark.parametrize(
+    ("options", "camera", "fov"),
+    [
+        ([], "RADIAL", "per_frame"),
+        (
+            [
+                "--epo-camera-model",
+                "SIMPLE_PINHOLE",
+                "--epo-fov-mode",
+                "shared",
+            ],
+            "SIMPLE_PINHOLE",
+            "shared",
+        ),
+    ],
+)
+def test_highres_reuse(
+    tmp_path, monkeypatch, tiny_model, offload, options, camera, fov
+):
     images = tmp_path / "images"
     images.mkdir()
     for i in range(3):
@@ -371,7 +391,16 @@ def test_highres_reuse(tmp_path, monkeypatch, tiny_model):
         assert set(entry) == {"depth"}  # dummy confidence masks the whole map
         assert entry["depth"].shape == (16, 16)
 
-    refine = Mock()
+    def export(initial, scene, *, images, **kwargs):
+        assert {p.stem for p in images.iterdir()} == set(depths)
+        if camera == "RADIAL":
+            assert images == first / "images"
+            assert not (scene / "images").exists()
+            (scene / "images").mkdir(parents=True)
+        else:
+            assert images == scene / "images"
+
+    refine = Mock(side_effect=export)
     monkeypatch.setitem(
         sys.modules, "loopmap.utils.epo_refine", Namespace(refine_scene=refine)
     )
@@ -385,15 +414,19 @@ def test_highres_reuse(tmp_path, monkeypatch, tiny_model):
         second,
         "--epo-fine-size",
         1920,
+        *options,
         "--device",
-        "cpu",
+        "cuda" if offload else "cpu",
+        *(["--offload"] if offload else []),
     )
     load.assert_called_once()
     refine.assert_called_once()
     assert refine.call_args.args[0] == initial
+    assert refine.call_args.kwargs["offload"] is offload
     assert refine.call_args.kwargs["fine_size"] == 1920
-    assert refine.call_args.kwargs["camera_model"] == "SIMPLE_PINHOLE"
-    assert {p.stem for p in (second / "images").iterdir()} == set(depths)
+    assert refine.call_args.kwargs["camera_model"] == camera
+    assert refine.call_args.kwargs["fov_mode"] == fov
+    assert (second / "images").is_dir()
 
 
 def test_colmap_cli_reports_missing_keys(tmp_path, monkeypatch, capsys):

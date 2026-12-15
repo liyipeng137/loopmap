@@ -92,7 +92,8 @@ def main() -> None:
     epo.add_argument(
         "--epo-refine",
         action="store_true",
-        help="refine with EPO-LM (implied by --from-loopmap)",
+        help="refine with EPO-LM using per-frame focal lengths and RADIAL "
+        "by default (implied by --from-loopmap)",
     )
     epo.add_argument(
         "--epo-fine-size",
@@ -100,10 +101,16 @@ def main() -> None:
         help="fine long side (default: 1024)",
     )
     epo.add_argument(
+        "--epo-fov-mode",
+        choices=("per_frame", "shared"),
+        help="fit one focal length per frame (default) or one for the scene, "
+        "with shared principal point and distortion",
+    )
+    epo.add_argument(
         "--epo-camera-model",
-        choices=("SIMPLE_PINHOLE", "RADIAL"),
-        help="fit SIMPLE_PINHOLE (default) or fit RADIAL and export "
-        "undistorted PINHOLE images and depths with COLMAP's automatic crop",
+        choices=("RADIAL", "SIMPLE_PINHOLE"),
+        help="fit RADIAL (default) and export uniformly cropped PINHOLE RGB "
+        "and depth, or fit SIMPLE_PINHOLE and keep the original images",
     )
     epo.add_argument(
         "--epo-anneal", type=int, help="annealing stages (default: 2)"
@@ -121,7 +128,8 @@ def main() -> None:
     parser.add_argument(
         "--offload",
         action="store_true",
-        help="chunk CUDA inference and offload cached tensors to host memory",
+        help="chunk LoopMap CUDA inference and reduce EPO-LM GPU memory "
+        "with CPU offload (also works with --from-loopmap)",
     )
     parser.add_argument(
         "--device", default="cuda" if torch.cuda.is_available() else "cpu"
@@ -134,12 +142,12 @@ def main() -> None:
         or args.steps
         or args.max_steps
         or args.long_side
-        or args.offload
         or args.memory_efficient
     ):
         parser.error("--from-loopmap cannot be combined with inference options")
     if not refine and (
         args.epo_camera_model
+        or args.epo_fov_mode
         or args.epo_depth_refit
         or args.epo_fine_size
         or args.epo_anneal is not None
@@ -173,7 +181,8 @@ def main() -> None:
             staging = Path(temporary)
             scene = staging / "scene"
             initial = (scene if args.keep_initial else staging) / "initial"
-            radial = args.epo_camera_model == "RADIAL"
+            camera_model = args.epo_camera_model or "RADIAL"
+            radial = refine and camera_model == "RADIAL"
             if args.from_loopmap:
                 saved = args.from_loopmap.expanduser()
                 if (saved / "initial").is_dir():
@@ -211,7 +220,9 @@ def main() -> None:
                     scene,
                     images=images,
                     device=args.device,
-                    camera_model=args.epo_camera_model or "SIMPLE_PINHOLE",
+                    offload=args.offload,
+                    camera_model=camera_model,
+                    fov_mode=args.epo_fov_mode or "per_frame",
                     fine_size=args.epo_fine_size or 1024,
                     anneal=2 if args.epo_anneal is None else args.epo_anneal,
                     depth_refit=args.epo_depth_refit or "field",

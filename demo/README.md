@@ -95,26 +95,32 @@ Install the [EPO submodule](https://github.com/liyipeng137/epo.git) from the Loo
 git submodule update --init -- third_party/epo
 python -m pip install -e ./third_party/epo
 
-# Run LoopMap once, refine at 1024 and keep the raw result for later use.
+# Default refinement: per-frame focal lengths, RADIAL, cropped pinhole output.
 loopmap-infer-highres --images frames/ --checkpoint loopmap.safetensors \
     --output scene-edges/ --offload --epo-refine --keep-initial
 
-# Reuse those cameras and depths with full-size RGB for 1920×1440 inputs.
+# Reuse the original LoopMap result with a larger fine grid and TSDF seeds.
 loopmap-infer-highres --from-loopmap scene-edges/initial/ \
     --output scene-tsdf/ --epo-fine-size 1920 --tsdf-init
 
-# Estimate radial distortion and export a ready-to-train pinhole scene.
+# Fit a single pinhole camera and keep the original images.
 loopmap-infer-highres --from-loopmap scene-edges/initial/ \
-    --output scene-undistorted/ --epo-camera-model RADIAL --epo-fine-size 1920
+    --output scene-shared/ --epo-fov-mode shared --epo-camera-model SIMPLE_PINHOLE
 ```
+
+With `--images`, refinement runs only when you pass `--epo-refine`. With `--from-loopmap`, refinement is automatic. Both use `--epo-fov-mode per_frame --epo-camera-model RADIAL` by default. The output directory itself is the training scene. Pass it to PERF-GS with `--scene scene-edges/ --downsample 1`.
+
+`--offload` requires CUDA. With `--images` it chunks LoopMap inference and moves cached tensors to the CPU. When EPO-LM runs, including with `--from-loopmap`, it also moves idle depths and distance fields to the CPU during annealing and rebuilds the photometric cache per stage. This reduces peak GPU memory without changing the requested refinement size or dropping frames. `--memory-efficient` applies only to LoopMap inference and cannot be combined with `--offload`.
 
 `--keep-initial` also works without `--epo-refine`. It saves the original COLMAP model and per-frame LoopMap Z-depth in `initial/`. For a `RADIAL` run it keeps the original views in `initial/images/`. Other runs reuse the scene's `images/`. Keep the model and its images together. `--from-loopmap` accepts the scene or its `initial/` directory, skips model loading and runs EPO into a new scene. Only use trusted local results. A regular COLMAP export without `depths.pth` lacks the required depth maps.
 
-Use overlapping images from one lens at a fixed zoom. EPO shares one square-pixel camera across the sequence. `--epo-camera-model SIMPLE_PINHOLE` (default) optimizes focal length and principal point. `RADIAL` also estimates `k1` and `k2`, then uses PyCOLMAP's default undistortion settings (`blank_pixels=0`) to choose a shared `PINHOLE` camera that avoids blank borders. The exported JPEG dimensions and principal point can change. OpenCV remaps RGB with bilinear interpolation. Z-depth and edge masks use nearest-neighbor sampling over the same field of view, with each fine-grid dimension scaled by the corresponding change in RGB size and rounded to the nearest pixel. Poses and world points stay in the refined world frame.
+Use overlapping images from one lens with the same dimensions and crop. EPO assumes square pixels and jointly estimates one principal point and one set of radial coefficients across all frames. `per_frame` fits a separate focal length per view. Use `--epo-fov-mode shared` to fit a single focal length. Either mode supports `--epo-camera-model SIMPLE_PINHOLE` to skip distortion fitting, undistortion and cropping.
+
+For `RADIAL`, EPO undistorts the images and removes a fixed margin of about 1/120 per side, preserving the aspect ratio when possible. Each output `PINHOLE` camera keeps its refined focal length and shifts its principal point by the crop offset. A 1920×1080 JPEG becomes 1888×1062, and its 1024×576 depth and edge masks become 1008×567 with the same field of view. The output size stays uniform across focal lengths. Strong distortion may leave some black border pixels. Poses and world points stay in the refined world frame.
 
 - `--epo-fine-size` sets the fine-stage long side (default 1024). EPO starts at 512, then extracts fresh edges from the full-resolution JPEGs resized to the requested grid. Increasing it uses more GPU memory. `--epo-anneal` sets the number of final tightening stages (default 2).
 - `sparse/0/` contains refined COLMAP cameras matching the exported JPEGs, `pairs.json`, optimization logs and `depths.pth` on the fine grid after any undistortion. `--epo-depth-refit field` fits a spatial scale field to the refined edge depths. `lstsq` fits one affine correction per view. `none` saves only edge depths and cannot be used for TSDF.
-- With EPO, `points3D.bin` and `points3D.ply` contain the same initialization. By default these are colored edge points (up to `--max-points`, 100,000 by default). `--tsdf-init` selects only the TSDF surface samples (`--tsdf-max-points`, default 200,000) fused from the refined poses, intrinsics and refit depth. For `RADIAL`, fusion resizes the undistorted RGB and scales the exported camera intrinsics to the actual depth dimensions.
+- With EPO, `points3D.bin` and `points3D.ply` contain the same initialization. By default these are colored edge points (up to `--max-points`, 100,000 by default). `--tsdf-init` selects only the TSDF surface samples (`--tsdf-max-points`, default 200,000) fused from the refined poses, intrinsics and refit depth. Fusion uses each view's exported intrinsics scaled to its depth dimensions and resizes the rectified RGB to match.
 
 ## Offline keyframe SLAM
 
