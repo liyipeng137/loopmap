@@ -19,18 +19,19 @@ import numpy as np
 from PIL import Image
 from scipy.spatial.transform import Rotation
 
+from .export import write_ply
+
 _IMAGE_POINT = np.dtype([("xy", "<f8", (2,)), ("id", "<u8")])
-# Each 3D point is unprojected from one pixel; store its one known observation.
+_POINT_FIELDS = [
+    ("id", "<u8"),
+    ("xyz", "<f8", (3,)),
+    ("rgb", "u1", (3,)),
+    ("error", "<f8"),
+    ("track_length", "<u8"),
+]
+# A pixel sample has one known observation. A fused TSDF point has none.
 _TRACKED_POINT = np.dtype(
-    [
-        ("id", "<u8"),
-        ("xyz", "<f8", (3,)),
-        ("rgb", "u1", (3,)),
-        ("error", "<f8"),
-        ("track_length", "<u8"),
-        ("image_id", "<i4"),
-        ("point2d_idx", "<i4"),
-    ]
+    [*_POINT_FIELDS, ("image_id", "<i4"), ("point2d_idx", "<i4")]
 )
 
 
@@ -111,7 +112,7 @@ def _validate_inputs(
     views, _, height, width = images.shape
     if min(views, height, width) < 1:
         raise ValueError("expected at least one nonempty image")
-    if points.shape != (views, height, width, 3):
+    if points is not None and points.shape != (views, height, width, 3):
         raise ValueError("points must match the images")
     if keep_mask is not None and (
         keep_mask.shape != (views, height, width) or keep_mask.dtype != np.bool_
@@ -146,9 +147,10 @@ def write_colmap_zip(
     *,
     camera_to_world: np.ndarray,
     intrinsics: np.ndarray,
-    points: np.ndarray,
     images: np.ndarray,
-    max_points: int = 100_000,
+    points: np.ndarray | None = None,
+    tsdf_depth: np.ndarray | None = None,
+    max_points: int | None = None,
     keep_mask: np.ndarray | None = None,
     filter_black: bool = False,
     filter_white: bool = False,
@@ -162,9 +164,19 @@ def write_colmap_zip(
     World poses and scale are preserved at inference resolution. At most
     ``max_points`` eligible pixels are sampled, balanced across views as far as
     their available pixels allow. Nonfinite colors are black in the PNG and
-    are not used for points. Each sample has one source observation, not a
-    matched multi-view track; the export is not a bundle-adjustment input.
+    are not used for points. Each pixel sample has one source observation.
+
+    Supply ``tsdf_depth`` (V, H, W) instead of ``points`` to fuse Z-depth.
+    The resulting points have empty tracks and are also saved in points3D.ply.
     """
+    if (points is None) == (tsdf_depth is None):
+        raise ValueError("supply exactly one of points or tsdf_depth")
+    if tsdf_depth is not None and (
+        keep_mask is not None or filter_black or filter_white
+    ):
+        raise ValueError("pixel selection filters require per-pixel points")
+    if max_points is None:
+        max_points = 200_000 if tsdf_depth is not None else 100_000
     max_points = _validate_inputs(
         camera_to_world, intrinsics, points, images, keep_mask, max_points
     )
@@ -195,7 +207,7 @@ def write_colmap_zip(
         keep_mask,
         filter_black,
         filter_white,
-        max_points,
+        max_points if points is not None else 0,
     )
     rng = np.random.default_rng(0)
     path = Path(path)
@@ -272,11 +284,11 @@ def write_colmap_zip(
                     Image.fromarray(rgb8).save(png, format="PNG")
                     out.writestr(f"images/{name}", png.getvalue(), ZIP_STORED)
 
-                xyz = points[index].reshape(-1, 3)
                 budget = quotas[index]
                 if not budget:
                     image_records.write(struct.pack("<Q", 0))
                     continue
+                xyz = points[index].reshape(-1, 3)
                 selected = np.flatnonzero(
                     np.unpackbits(masks[index], count=height * width)
                 )
@@ -314,6 +326,26 @@ def write_colmap_zip(
                 records["point2d_idx"] = np.arange(n)
                 point_records.write(records.tobytes())
                 count += n
+            if tsdf_depth is not None:
+                from .tsdf import tsdf_point_cloud
+
+                xyz, colors = tsdf_point_cloud(
+                    images=images,
+                    depth=tsdf_depth,
+                    intrinsics=intrinsics,
+                    camera_to_world=camera_to_world,
+                    max_points=max_points,
+                )
+                count = len(xyz)
+                records = np.zeros(count, dtype=_POINT_FIELDS)
+                records["id"] = np.arange(1, count + 1)
+                records["xyz"] = xyz
+                records["rgb"] = colors
+                records["error"] = -1
+                point_records.write(records.tobytes())
+                ply = tmp / "points3D.ply"
+                write_ply(ply, xyz, colors)
+                out.write(ply, "sparse/0/points3D.ply")
             point_records.seek(0)
             point_records.write(struct.pack("<Q", count))
             for handle in (cameras, image_records, rigs, frames, point_records):

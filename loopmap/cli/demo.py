@@ -24,6 +24,7 @@ import torch
 
 from loopmap.cli._arguments import (
     RESIZE_POLICIES,
+    add_reconstruction_arguments,
     add_schedule_arguments,
     empty_output_directory,
     image_paths,
@@ -31,6 +32,7 @@ from loopmap.cli._arguments import (
     patch_multiple,
     positive_int,
     resolve_cli_memory_option,
+    resolve_tsdf_points,
     validate_device,
     validate_num_gpus,
 )
@@ -38,7 +40,7 @@ from loopmap.inference import LoopMapper, load_images
 from loopmap.models._device import default_device
 from loopmap.models.adaptive_stopping import LATENT_TOKEN_RMSE_DEFAULT_CUTOFF
 from loopmap.sequence_parallel import ParallelLoopMapper
-from loopmap.utils.export import point_cloud, write_ply
+from loopmap.utils.export import export_cloud, write_ply
 
 
 def parse_steps(text: str | None) -> list[int] | None:
@@ -121,6 +123,7 @@ def main() -> None:
         help="sequence-parallel GPUs on this host (default: 1)",
     )
     add_schedule_arguments(parser)
+    add_reconstruction_arguments(parser)
     args = parser.parse_args()
     requested = args.decode_steps or []
     if requested and requested[-1] > args.max_steps:
@@ -129,11 +132,12 @@ def main() -> None:
         validate_device(args.device)
         validate_num_gpus(args.num_gpus, args.device)
         empty_output_directory(args.output)
+        tsdf_points = resolve_tsdf_points(args)
         paths = image_paths(args.images)
         images = load_images(
             paths, long_side=args.long_side, resize_policy=args.resize_policy
         )
-    except (OSError, RuntimeError, ValueError) as error:
+    except (ImportError, OSError, RuntimeError, ValueError) as error:
         parser.error(str(error))
     print(f"{len(paths)} images at {images.shape[-2]}x{images.shape[-1]}")
 
@@ -141,6 +145,7 @@ def main() -> None:
         "criterion": "latent_token_rmse",
         "cutoff": args.cutoff,
         "patience": args.patience,
+        "camera_early_stop": args.camera_early_stop,
     }
     mem_opt = resolve_cli_memory_option(args)
     with ExitStack() as stack:
@@ -204,7 +209,7 @@ def main() -> None:
             files.append(f"{name}.npz")
             message = f"{name} (pass {step}): {output / files[-1]}"
             if not args.no_ply:
-                points, colors = point_cloud(arrays["points"], image_array)
+                points, colors = export_cloud(arrays, image_array, tsdf_points)
                 write_ply(output / f"{name}.ply", points, colors)
                 files.append(f"{name}.ply")
                 message += f", {len(points)} points -> {output / files[-1]}"
@@ -229,7 +234,7 @@ def main() -> None:
             json.dumps(summary, indent=1, allow_nan=False) + "\n",
             encoding="utf-8",
         )
-    except OSError as error:
+    except (OSError, RuntimeError, ValueError) as error:
         parser.error(str(error))
 
 

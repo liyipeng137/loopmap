@@ -12,7 +12,7 @@ change is the RMSE over its channels of ``z_k - z_{k-1}``; the signal of pass
 ``k`` is the camera tokens' mean change plus the image-patch tokens' mean change
 (register tokens excluded). ``K_stop`` is the first pass whose signal stays
 below ``cutoff`` for ``patience`` consecutive transitions, else ``max_steps``.
-``LoopMap.forward`` runs the loop with this rule.
+``camera_early_stop`` also allows one last pass after stable camera predictions.
 """
 
 from __future__ import annotations
@@ -26,6 +26,9 @@ from typing import Any
 import torch
 from torch import Tensor
 
+from loopmap.utils.camera import quat_to_mat
+
+from .memory_efficient_inference import RetainedOutputs
 from .sequence_parallel_inference import SequenceParallelInference
 
 LATENT_TOKEN_RMSE_CRITERION = "latent_token_rmse"
@@ -36,6 +39,7 @@ DEFAULT_ADAPTIVE_STOPPING = {
     "cutoff": LATENT_TOKEN_RMSE_DEFAULT_CUTOFF,
     "patience": 1,
     "max_steps": 32,
+    "camera_early_stop": False,
 }
 # Latent tokens (batch x frames x tokens) reduced per chunk by
 # `latent_token_rmse_terms`: bounds its FP32 temporaries (~128 MiB each at 1024
@@ -72,15 +76,20 @@ def validated_decode_steps(
 
 @dataclass(frozen=True)
 class AdaptiveStoppingConfig:
-    """The latent-token RMSE rule: stop at the first pass whose signal is below
-    ``cutoff`` for ``patience`` transitions."""
+    """Latent-token RMSE with an optional camera stability check.
+
+    A zero cutoff disables both rules for fixed-length inference.
+    """
 
     criterion: str = LATENT_TOKEN_RMSE_CRITERION
     cutoff: float = LATENT_TOKEN_RMSE_DEFAULT_CUTOFF
     max_steps: int = 32
     patience: int = 1
+    camera_early_stop: bool = False
 
     def __post_init__(self) -> None:
+        if not isinstance(self.camera_early_stop, bool):
+            raise ValueError("camera_early_stop must be a boolean")
         if self.criterion != LATENT_TOKEN_RMSE_CRITERION:
             raise ValueError(
                 f"LoopMap supports the {LATENT_TOKEN_RMSE_CRITERION!r} "
@@ -105,6 +114,7 @@ class AdaptiveStoppingConfig:
             "max_steps",
             "patience",
             "comparison",
+            "camera_early_stop",
         }
         if unknown:
             raise ValueError(
@@ -130,6 +140,7 @@ class AdaptiveStoppingConfig:
             "comparison": "<",
             "patience": self.patience,
             "max_steps": self.max_steps,
+            "camera_early_stop": self.camera_early_stop,
         }
 
 
@@ -255,6 +266,66 @@ def latent_stopping_signal(
     return camera_term + patch_term
 
 
+def _camera_state(pose: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+    """Remove the arbitrary world rotation, translation and scene scale."""
+    rotation = quat_to_mat(pose[..., 3:7])
+    axes = rotation[:, :1] @ rotation.mT
+    centers = -(axes @ pose[..., :3, None]).squeeze(-1)
+    centers = centers - centers.mean(dim=1, keepdim=True)
+    radius = centers.square().sum(-1).mean(1, keepdim=True).sqrt()
+    centers = centers / radius.clamp_min(1e-8).unsqueeze(-1)
+    # The image dimensions cancel in the log focal ratio between passes.
+    log_focal = -torch.tan(pose[..., 7:9] * 0.5).log()
+    return axes, centers, log_focal
+
+
+class CameraStability:
+    """Compare successive cameras without keeping dense features."""
+
+    def __init__(self, config: AdaptiveStoppingConfig) -> None:
+        self.enabled = config.camera_early_stop and config.cutoff > 0
+        self._previous_camera: tuple[Tensor, Tensor, Tensor] | None = None
+        self._previous_stable: Tensor | None = None
+        self.pending: Tensor | None = None
+
+    def needs_camera(self, step: int) -> bool:
+        """Check passes 3–31, including the last pass of a resumable run."""
+        return self.enabled and 3 <= step <= 31
+
+    @torch.no_grad()
+    def observe(
+        self, pose: Tensor, signals: Sequence[Tensor] | Sequence[float]
+    ) -> None:
+        """Schedule the next pass as the endpoint after two stable changes.
+
+        Based on KevinXu02/faster-loopmap (cameras.py). The gate uses RMS
+        rotation, normalized camera displacement and log focal change per
+        sample. Keep the decision on device until the next latent check.
+        """
+        with torch.autocast(device_type=pose.device.type, enabled=False):
+            current = _camera_state(pose.float())
+            previous, self._previous_camera = self._previous_camera, current
+            if previous is None:
+                return
+            r, p, f = current
+            half_sine = (r - previous[0]).norm(dim=(-1, -2)) / math.sqrt(8)
+            angle = 2 * half_sine.clamp_max(1).asin()
+            stable = (
+                (angle.square().mean(1) < math.radians(0.15) ** 2)
+                & ((p - previous[1]).square().sum(-1).mean(1) < 0.005**2)
+                & ((f - previous[2]).square().mean((1, 2)) < 0.005**2)
+            )
+            if self._previous_stable is not None:
+                signal = signals[-1]
+                self.pending = (
+                    self._previous_stable
+                    & stable
+                    & (signal <= 0.8)
+                    & (signal <= 1.1 * signals[-2])
+                )
+            self._previous_stable = stable
+
+
 class AdaptiveStopping:
     """The state of the stopping rule over one refinement loop of a batch of
     ``batch_size`` samples.
@@ -291,6 +362,7 @@ class AdaptiveStopping:
         # selected endpoint (e.g. pose, depth).
         self.takes_endpoint = torch.zeros_like(self.stopped)
         self.endpoint: tuple[Tensor, ...] | None = None
+        self.camera = CameraStability(config)
 
     def update(
         self,
@@ -335,9 +407,17 @@ class AdaptiveStopping:
                 self.consecutive_hits + 1,
                 torch.zeros_like(self.consecutive_hits),
             )
-            newly_stopped = (
-                self.consecutive_hits >= self.config.patience
-            ) & ~self.stopped
+            ready = self.consecutive_hits >= self.config.patience
+            if self.camera.pending is not None:
+                if sequence_parallel is not None:
+                    dist.broadcast(
+                        self.camera.pending,
+                        src=sequence_parallel._group_src(0),
+                        group=sequence_parallel.group,
+                    )
+                ready |= self.camera.pending
+                self.camera.pending = None
+            newly_stopped = ready & ~self.stopped
             self.stopped |= newly_stopped
             self.stop_steps = torch.where(
                 newly_stopped,
@@ -385,7 +465,7 @@ class AdaptiveStopping:
         """Whether pass ``step`` could be selected as an endpoint."""
         if self.all_stopped:
             return False
-        if step == max_steps:
+        if step == max_steps or self.camera.pending is not None:
             return True
         return (
             step >= 2
@@ -395,6 +475,16 @@ class AdaptiveStopping:
                 or int(self.consecutive_hits.max()) + 1 >= self.config.patience
             )
         )
+
+    def retained_outputs(self, step: int, *, decode: bool) -> RetainedOutputs:
+        """Keep depth features for every possible endpoint, including a
+        pending camera stop. Otherwise only the camera head may need tokens.
+        """
+        if decode or self.can_be_endpoint(step, self.config.max_steps):
+            return "dense"
+        if not self.all_stopped and self.camera.needs_camera(step):
+            return "camera"
+        return "none"
 
     def signal_history(self) -> Tensor:
         """The evaluated signals, ``(transitions, B)`` FP32 (pass 2 on, while

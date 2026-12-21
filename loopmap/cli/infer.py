@@ -9,7 +9,8 @@
     loopmap-infer --checkpoint loopmap.safetensors \
         --images frames/ --output scene.npz [--steps 8] [--ply scene.ply]
 
-Without ``--steps`` the refinement stops adaptively (latent-token RMSE rule).
+Without ``--steps`` the refinement stops adaptively. Use ``--camera-early-stop``
+for an additional camera stability check.
 """
 
 import argparse
@@ -22,19 +23,21 @@ import torch
 
 from loopmap.cli._arguments import (
     RESIZE_POLICIES,
+    add_reconstruction_arguments,
     add_schedule_arguments,
     image_paths,
     output_file,
     patch_multiple,
     positive_int,
     resolve_cli_memory_option,
+    resolve_tsdf_points,
     validate_device,
     validate_num_gpus,
 )
 from loopmap.inference import LoopMapper, load_images
 from loopmap.models._device import default_device
 from loopmap.sequence_parallel import ParallelLoopMapper
-from loopmap.utils.export import point_cloud, write_ply
+from loopmap.utils.export import export_cloud, write_ply
 
 
 def video_frames(video: Path, every: int, directory: Path) -> list[Path]:
@@ -85,8 +88,14 @@ def main() -> None:
     parser.add_argument(
         "--output", required=True, type=Path, help="output .npz"
     )
-    parser.add_argument(
+    passes = parser.add_mutually_exclusive_group()
+    passes.add_argument(
         "--steps", type=positive_int, help="fixed passes (default: adaptive)"
+    )
+    passes.add_argument(
+        "--max-steps",
+        type=positive_int,
+        help="adaptive pass limit (default: 32)",
     )
     parser.add_argument(
         "--video-every",
@@ -117,7 +126,10 @@ def main() -> None:
         help="sequence-parallel GPUs on this host (default: 1)",
     )
     add_schedule_arguments(parser)
+    add_reconstruction_arguments(parser)
     args = parser.parse_args()
+    if args.steps is not None and args.camera_early_stop:
+        parser.error("--camera-early-stop cannot be combined with --steps")
 
     source = args.images
     output = args.output
@@ -137,6 +149,9 @@ def main() -> None:
                 f"image directory or video file not found: {source}"
             )
         output_file(output)
+        tsdf_points = resolve_tsdf_points(args)
+        if tsdf_points and args.ply is None:
+            args.ply = output.with_suffix(".ply")
         if args.ply:
             output_file(args.ply)
         destinations = [output, *([args.ply] if args.ply else [])]
@@ -160,7 +175,7 @@ def main() -> None:
                 long_side=args.long_side,
                 resize_policy=args.resize_policy,
             )
-    except (OSError, ValueError) as error:
+    except (ImportError, OSError, ValueError) as error:
         parser.error(str(error))
 
     mem_opt = resolve_cli_memory_option(args)
@@ -184,7 +199,13 @@ def main() -> None:
                     memory_efficient=mem_opt,
                 )
             if args.steps is None:
-                result = model.loop(images).primary
+                result = model.loop(
+                    images,
+                    max_steps=args.max_steps,
+                    adaptive_stopping={
+                        "camera_early_stop": args.camera_early_stop
+                    },
+                ).primary
             else:
                 result = model.loop(
                     images, max_steps=args.steps, adaptive_stopping=False
@@ -193,9 +214,9 @@ def main() -> None:
             parser.error(str(error))
         arrays = result.to_numpy()
     image_array = images.numpy()
-    if args.ply:
-        points, colors = point_cloud(arrays["points"], image_array)
     try:
+        if args.ply:
+            points, colors = export_cloud(arrays, image_array, tsdf_points)
         output.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=output.parent) as temporary:
             staging = Path(temporary) / "scene.npz"
@@ -212,7 +233,7 @@ def main() -> None:
                 staging = Path(temporary) / "scene.ply"
                 write_ply(staging, points, colors)
                 staging.replace(args.ply)
-    except OSError as error:
+    except (OSError, RuntimeError, ValueError) as error:
         parser.error(str(error))
     print(
         f"{len(paths)} views, {result.refinement_steps} refinement passes "

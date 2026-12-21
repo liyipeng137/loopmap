@@ -35,7 +35,8 @@ loopmap-infer --checkpoint loopmap.safetensors --images clip.mp4 --video-every 1
     --steps 8 --device cpu --output video.npz
 ```
 
-- `loopmap-demo` stops after at most 8 passes by default; `loopmap-infer` uses the API's default cap of 32 unless `--steps` is set.
+- `loopmap-demo` stops after at most 8 passes by default. `loopmap-infer` uses the API's default cap of 32. Use `--max-steps` to change either limit.
+- Both commands support `--camera-early-stop` to finish one pass after camera predictions stabilize. Omit it for fixed `--steps`. See [camera stability and TSDF initialization](../docs/api.md#camera-stability-and-tsdf-initialization).
 - Both commands support `--long-side`, `--resize-policy {strict,stretch}`, `--accelerate {auto,balanced,sparse,low_vram,off}`, `--memory-efficient {auto,on,offload,low_vram,off}`, and `--num-gpus P` (sequence-parallel CUDA inference on one host).
 - The `python demo/demo.py` and `python scripts/infer.py` compatibility wrappers remain available from a checkout or extracted source distribution.
 
@@ -51,7 +52,7 @@ Load the NPZ with `numpy.load(path, allow_pickle=False)`. Every array shares the
 - `refinement_steps`: scalar pass index `K`
 - `frames`: Unicode string array of image basenames or generated video frame labels such as `000010.png` (zero-based source frame index, not a permanent file)
 
-PLY exports use binary little-endian XYZ + RGB and keep all finite points.
+PLY exports use binary little-endian XYZ + RGB and keep all finite points by default. For fused surface samples install `python -m pip install -e ".[tsdf]"` and pass `--tsdf-init`. Set `--tsdf-max-points` to change the sample count (default 200,000). With `loopmap-infer`, the PLY path defaults to the NPZ path with a `.ply` suffix. With `loopmap-demo`, each exported pass gets its own PLY. The NPZ always retains its original dense point grid.
 
 ## COLMAP binary export
 
@@ -61,6 +62,9 @@ To export a saved pass from the command line:
 
 ```bash
 loopmap-export-colmap out/K_stop.npz scene.zip --max-points 100000
+
+# Fuse a saved RGB-D pass without rerunning the network.
+loopmap-export-colmap out/K_stop.npz scene-tsdf.zip --tsdf-init --max-points 200000
 ```
 
 Extract the archive and open `sparse/0` in COLMAP with `images/` as the image directory:
@@ -68,7 +72,7 @@ Extract the archive and open `sparse/0` in COLMAP with `images/` as the image di
 - Contains modern COLMAP binary files: `rigs.bin`, `frames.bin`, `cameras.bin`, `images.bin`, and `points3D.bin`.
 - Generated PNG names (`frame_000001.png`, …) follow the NPZ view order at inference resolution, with intrinsics and 2D observations shifted by `+0.5` pixels to COLMAP's convention.
 - `--max-points` is a global cap distributed as evenly across views as available observations allow (`--max-points 0` keeps only cameras and images).
-- Each sampled 3D point has one source-pixel observation, not a multi-view track for bundle adjustment.
+- Pixel samples have one source-pixel observation. With `--tsdf-init`, `--max-points` specifies the fused point count (default 200,000). The archive includes the same XYZ and RGB in `sparse/0/points3D.bin` and `sparse/0/points3D.ply`. Fused points have empty tracks because they have no individual source observation.
 
 ## Offline keyframe SLAM
 

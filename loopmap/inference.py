@@ -64,7 +64,6 @@ from loopmap.models.loopmap import (
 from loopmap.models.memory_efficient_inference import (
     MemoryEfficientInference,
     MemoryOptions,
-    RetainedOutputs,
     resolve_memory_efficient,
 )
 from loopmap.models.sequence_parallel_inference import (
@@ -207,6 +206,26 @@ class Reconstruction:
     depth: Tensor  # (V, H, W) z-depth
     points: Tensor  # (V, H, W, 3) world points
     refinement_steps: int  # the endpoint's refinement pass
+
+    def tsdf_point_cloud(
+        self, images: Tensor | np.ndarray, *, max_points: int = 200_000
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Fuse the original inference RGB batch into world XYZ and uint8 RGB.
+
+        Uses the predicted Z-depth and each view's intrinsics. Only the RGB-D
+        and camera arrays are needed on the CPU.
+        """
+        from loopmap.utils.tsdf import tsdf_point_cloud
+
+        return tsdf_point_cloud(
+            images=images.detach().cpu().numpy()
+            if isinstance(images, Tensor)
+            else images,
+            depth=self.depth.detach().cpu().numpy(),
+            intrinsics=self.intrinsics.detach().cpu().numpy(),
+            camera_to_world=self.camera_to_world.detach().cpu().numpy(),
+            max_points=max_points,
+        )
 
     def to_numpy(self) -> dict[str, Any]:
         return {
@@ -606,10 +625,11 @@ class LoopMapper:
         requested pass is decoded and the stopping rule has decided (or
         ``max_steps``). Without ``decode_steps`` the loop exits at ``K_stop``.
 
-        ``adaptive_stopping`` configures the latent-token RMSE stopping rule
-        (:class:`AdaptiveStoppingConfig`, a mapping, or ``False`` for a fixed
-        budget of ``max_steps`` passes). Pass ``return_state=True`` to retain a
-        :class:`LoopState` for :meth:`continue_loop` (or ``resume=...``),
+        Set ``camera_early_stop=True`` in :class:`AdaptiveStoppingConfig` or
+        its mapping to check camera stability alongside latent-token RMSE.
+        Pass ``adaptive_stopping=False`` for a fixed budget of ``max_steps``
+        passes. Pass ``return_state=True`` to retain a :class:`LoopState`
+        for :meth:`continue_loop` (or ``resume=...``),
         ``sequence_parallel=True`` inside a ``torchrun`` process group to shard
         views across ranks, or ``accelerate`` / ``memory_efficient`` to
         override this mapper's schedule for a single call.
@@ -859,18 +879,13 @@ class LoopMapper:
         try:
             for step in range(first_step, max_steps + 1):
                 last_of_resumed = resume is not None and step == max_steps
-                can_be_endpoint = state.stopping.can_be_endpoint(
-                    step, max_steps
-                )
-                retained: RetainedOutputs = (
-                    "dense"
-                    if (
+                retained = state.stopping.retained_outputs(
+                    step,
+                    decode=(
                         not drop_undecoded
-                        or can_be_endpoint
                         or step in decode_set
                         or last_of_resumed
-                    )
-                    else "none"
+                    ),
                 )
                 outputs, patch_token_start, state.latent_state = (
                     self.model.refine_latent_once(
@@ -891,10 +906,16 @@ class LoopMapper:
                     )
                     is not None,
                 )
-                if is_endpoint or step in decode_set or last_of_resumed:
-                    pose, depth = self.model.decode_refinement(
-                        state.images, outputs, patch_token_start
-                    )
+                endpoint = self.model.decode_step(
+                    state.images,
+                    outputs,
+                    patch_token_start,
+                    state.stopping,
+                    step,
+                    decode=is_endpoint or step in decode_set or last_of_resumed,
+                )
+                if endpoint is not None:
+                    pose, depth = endpoint
                     camera_to_world, intrinsics, points = (
                         decode_cameras_and_points(pose, depth)
                     )

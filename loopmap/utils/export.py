@@ -73,3 +73,21 @@ def point_cloud(
     return xyz[valid], (np.clip(rgb[valid], 0, 1) * 255).round().astype(
         np.uint8
     )
+
+
+def export_cloud(
+    arrays: dict, images: np.ndarray, tsdf_points: int | None
+) -> tuple[np.ndarray, np.ndarray]:
+    """Reuse the arrays already copied to the CPU for NPZ export."""
+    if tsdf_points is None:
+        return point_cloud(arrays["points"], images)
+
+    from .tsdf import tsdf_point_cloud
+
+    return tsdf_point_cloud(
+        images=images,
+        depth=arrays["depth"],
+        intrinsics=arrays["intrinsics"],
+        camera_to_world=arrays["camera_to_world"],
+        max_points=tsdf_points,
+    )

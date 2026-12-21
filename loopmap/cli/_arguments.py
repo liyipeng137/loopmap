@@ -17,6 +17,38 @@ IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff"}
 RESIZE_POLICIES = ("strict", "stretch")
 
 
+def add_reconstruction_arguments(parser: argparse.ArgumentParser) -> None:
+    """Optional camera stopping and surface initialization for inference."""
+    parser.add_argument(
+        "--camera-early-stop",
+        action="store_true",
+        help="also finish one pass after camera predictions stabilize",
+    )
+    parser.add_argument(
+        "--tsdf-init",
+        action="store_true",
+        help="write TSDF surface samples to PLY (requires the tsdf extra)",
+    )
+    parser.add_argument(
+        "--tsdf-max-points",
+        type=positive_int,
+        help="number of TSDF initialization points (default: 200000)",
+    )
+
+
+def resolve_tsdf_points(args: argparse.Namespace) -> int | None:
+    """Check the optional dependency before loading the model."""
+    if not args.tsdf_init:
+        if args.tsdf_max_points is not None:
+            raise ValueError("--tsdf-max-points requires --tsdf-init")
+        return None
+    if getattr(args, "no_ply", False):
+        raise ValueError("--tsdf-init cannot be combined with --no-ply")
+    from loopmap.utils import tsdf  # noqa: F401
+
+    return args.tsdf_max_points or 200_000
+
+
 def add_schedule_arguments(parser: argparse.ArgumentParser) -> None:
     """Add unified ``--accelerate`` and ``--memory-efficient`` CLI flags."""
     parser.add_argument(

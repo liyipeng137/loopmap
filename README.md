@@ -128,6 +128,19 @@ axes (+X right, +Y down, +Z forward), relative to the first view and up to a glo
 scale. See the [inference API](docs/api.md) for resize transforms, output shapes, checkpoint verification,
 and how to continue a loop after it has stopped.
 
+### Optional camera stopping and TSDF initialization
+
+For multi-view inference, add `--camera-early-stop` to check camera stability alongside the latent stopping rule. Add `--tsdf-init` to fuse the predicted RGB-D views on the CPU and write a colored surface point cloud. Both options are off by default.
+
+```bash
+python -m pip install -e ".[tsdf]"
+loopmap-infer --checkpoint loopmap.safetensors --images frames/ \
+    --accelerate low_vram --max-steps 12 --camera-early-stop \
+    --tsdf-init --output scene.npz
+```
+
+This writes `scene.npz` and `scene.ply`. See the [Python API](docs/api.md#camera-stability-and-tsdf-initialization) and [COLMAP export](demo/README.md#colmap-binary-export) for details.
+
 ### Acceleration & Memory Presets
 
 `LoopMapper` exposes two consistent schedule options (`accelerate` and `memory_efficient`, both defaulting to `"auto"`),

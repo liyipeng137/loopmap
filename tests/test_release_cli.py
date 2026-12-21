@@ -9,6 +9,8 @@
 - Invalid CLI inputs fail before inference, decoder work, or output writes.
 - Video capture is released on decoder and frame-write errors.
 - Tiny CPU inference writes usable NPZ/PLY and converts to a COLMAP bundle.
+- TSDF initialization keeps the NPZ dense and gives PLY and COLMAP the same
+  fused world points, with no synthetic observations.
 - PLY filtering skips nonfinite samples and handles an empty result.
 - Sky segmentation handles constant/invalid responses and local model paths.
 - Mixed-aspect CLI policy, broken symlinks, bad devices, and directory outputs
@@ -16,6 +18,7 @@
 """
 
 import json
+import struct
 import sys
 from argparse import Namespace
 from pathlib import Path
@@ -45,6 +48,7 @@ def _run(command, monkeypatch, *args):
     ("command", "extra", "message"),
     [
         (infer, ["--steps", "0"], "positive integer"),
+        (infer, ["--steps", "8", "--camera-early-stop"], "cannot be combined"),
         (infer, ["--video-every", "0"], "positive integer"),
         (infer, [], "video file not found"),
         (
@@ -223,6 +227,86 @@ def test_inference_and_export(tmp_path, tiny_model, monkeypatch, capsys):
     )
     summary = json.loads((output / "summary.json").read_text(encoding="utf-8"))
     assert summary["files"] == ["K_stop.npz"]
+
+
+def test_tsdf_inference_and_colmap(tmp_path, monkeypatch):
+    pytest.importorskip("open3d")
+    import torch
+
+    from loopmap import Reconstruction
+
+    # Six separate planes. The last one has fewer triangles than the rest.
+    images = tmp_path / "frames"
+    images.mkdir()
+    for i in range(6):
+        Image.new("RGB", (64, 64), "red").save(images / f"{i}.png")
+    poses = torch.eye(4).repeat(6, 1, 1)
+    poses[:, 0, 3] = 2 * torch.arange(6)
+    k = torch.tensor([[70.0, 0, 31.5], [0, 70, 31.5], [0, 0, 1]])
+    depth = torch.ones(6, 64, 64)
+    depth[-1, 24:, :] = 0
+    result = Reconstruction(
+        poses, k.repeat(6, 1, 1), depth, torch.zeros(6, 64, 64, 3), 6
+    )
+
+    def loop(images, *, max_steps, adaptive_stopping):
+        assert max_steps == 12 and adaptive_stopping["camera_early_stop"]
+        return Namespace(primary=result)
+
+    monkeypatch.setattr(
+        LoopMapper, "from_checkpoint", lambda *a, **kw: Namespace(loop=loop)
+    )
+    npz = tmp_path / "scene.npz"
+    _run(
+        infer,
+        monkeypatch,
+        "--checkpoint",
+        "unused",
+        "--images",
+        images,
+        "--output",
+        npz,
+        "--device",
+        "cpu",
+        "--long-side",
+        64,
+        "--camera-early-stop",
+        "--max-steps",
+        12,
+        "--tsdf-init",
+        "--tsdf-max-points",
+        1000,
+    )
+    with np.load(npz) as saved:
+        assert not saved["points"].any()
+        np.testing.assert_array_equal(saved["depth"], depth.numpy())
+    archive = tmp_path / "scene.zip"
+    _run(
+        export_colmap,
+        monkeypatch,
+        npz,
+        archive,
+        "--tsdf-init",
+        "--max-points",
+        1000,
+    )
+    with ZipFile(archive) as bundle:
+        bundle.extractall(tmp_path)
+    sparse = tmp_path / "sparse/0"
+    raw = (sparse / "points3D.bin").read_bytes()
+    assert struct.unpack_from("<Q", raw) == (1000,)
+    records = list(struct.iter_unpack("<Q3d3BdQ", raw[8:]))
+    assert len(records) == 1000 and all(r[-1] == 0 for r in records)
+    xyz = np.array([r[1:4] for r in records])
+    assert set(np.rint(xyz[:, 0] / 2)) == {0, 1, 2, 3, 4}
+    np.testing.assert_allclose(xyz[:, 2], 1.0, atol=0.02)
+    ply = (sparse / "points3D.ply").read_bytes()
+    assert ply == npz.with_suffix(".ply").read_bytes()
+    vertices = list(
+        struct.iter_unpack("<3f3B", ply.split(b"end_header\n", 1)[1])
+    )
+    assert vertices == [r[1:7] for r in records]
+    assert vertices[0][3:] == (255, 0, 0)
 
 
 def test_colmap_cli_reports_missing_keys(tmp_path, monkeypatch, capsys):
