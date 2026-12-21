@@ -8,6 +8,7 @@
 
 import argparse
 import math
+from collections.abc import Iterable
 from pathlib import Path
 
 from loopmap.models.accelerated import ACCELERATE_PRESETS
@@ -145,13 +146,16 @@ def nonnegative_finite(text: str) -> float:
     return value
 
 
-def image_paths(directory: Path) -> list[Path]:
+def image_paths(
+    directory: Path, *, extra_suffixes: Iterable[str] = ()
+) -> list[Path]:
     if not directory.is_dir():
         raise ValueError(f"not an image directory: {directory}")
+    suffixes = IMAGE_SUFFIXES.union(extra_suffixes)
     paths = sorted(
         p
         for p in directory.iterdir()
-        if p.suffix.lower() in IMAGE_SUFFIXES and p.is_file()
+        if p.suffix.lower() in suffixes and p.is_file()
     )
     if not paths:
         raise ValueError(f"no supported images in {directory}")

@@ -35,6 +35,25 @@ For one decoded pass:
 
 Decoded tensors are FP32 on the mapper's device. `Reconstruction.to_numpy()` copies CUDA outputs to CPU. Call it only for results you need on the host. For CLI output names and format details see the [README](../README.md).
 
+## Original-resolution COLMAP export
+
+Pass the original image paths in inference order to export JPEGs with matching intrinsics and 2D observations. The camera poses, world points and depth scale are unchanged.
+
+```python
+from loopmap.utils.colmap import write_colmap_zip
+
+write_colmap_zip(
+    "scene.zip",
+    images=sequence.images.numpy(),
+    source_images=[t.path for t in sequence.transforms],
+    camera_to_world=reconstruction.camera_to_world.cpu().numpy(),
+    intrinsics=reconstruction.intrinsics.cpu().numpy(),
+    points=reconstruction.points.cpu().numpy(),
+)
+```
+
+For TSDF fusion replace the `points` argument with `tsdf_depth=reconstruction.depth.cpu().numpy()`. Keep the inference intrinsics in both cases. The exporter computes the source-to-inference size ratios separately for each axis to account for patch rounding. With `sx = source_width / inference_width`, the COLMAP focal length is `fx * sx` and the principal point is `(cx + 0.5) * sx`. The same mapping applies to observations and the vertical axis.
+
 ## Camera stability and TSDF initialization
 
 Both features are optional and work independently. Install Open3D with `python -m pip install -e ".[tsdf]"` to use TSDF.
@@ -46,7 +65,7 @@ result = mapper.loop(
 xyz, rgb = result.primary.tsdf_point_cloud(sequence.images, max_points=200_000)
 ```
 
-The [Faster LoopMap camera check](https://github.com/KevinXu02/faster-loopmap/blob/347750f1e09611285a63b9d17f44d63b05a1c5cb/faster_loopmap/cameras.py#L11-L61) reads the camera head from pass 3. On passes 5–31, the last two changes must each have RMS rotation below 0.15°, normalized camera centre displacement below 0.005 and log focal change below 0.005. The latent residual must be at most 0.8 and at most 1.1 times its previous value. The next pass supplies the final cameras and depth within the existing limit. The earliest camera-based endpoint is pass 6. The latent rule can still stop immediately. Fixed inference or a zero cutoff disables both checks. Camera stability is measured across views, so isolated weakly textured views may still change.
+The camera check, adapted from [Faster LoopMap](https://github.com/KevinXu02/faster-loopmap/blob/347750f1e09611285a63b9d17f44d63b05a1c5cb/faster_loopmap/cameras.py#L11-L61), reads the camera head from pass 3. On passes 6–31, the last three consecutive changes must each have RMS rotation below 0.15°, normalized camera centre displacement below 0.005 and log focal change below 0.005. The latent residual must be at most 0.8 and at most 1.1 times its previous value. The next pass supplies the final cameras and depth within the existing limit. The earliest camera-based endpoint is pass 7. The latent rule can still stop immediately. Fixed inference or a zero cutoff disables both checks. Camera stability is measured across views, so isolated weakly textured views may still change.
 
 Use the same RGB tensor and view order passed to inference. TSDF uses camera Z-depth, the intrinsics of each view and OpenCV camera-to-world poses. Fusion uses 0.02 voxels, a 0.06 truncation distance and valid depths in (0.05, 50), all in the reconstruction's length units. Open3D retains up to five connected surface components ranked by triangle count. It samples the requested number of points, using mesh vertices when enough are available and surface sampling otherwise.
 

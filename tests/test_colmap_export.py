@@ -8,11 +8,14 @@
 
 - Binary export includes matching images, poses and bounded source tracks.
 - COLMAP reads the model and projects the exported observations correctly.
+- Original JPEGs, oriented HEIC views, cameras and observations stay aligned
+  when the inference grid is resized independently along the two axes.
 - The point cap redistributes spare quotas, including points-only and zero caps.
 - Non-rigid transforms and unsupported intrinsics are rejected.
 - Extreme coordinates that overflow reprojection error are skipped.
 """
 
+import io
 import struct
 from pathlib import Path
 from zipfile import ZipFile
@@ -125,6 +128,87 @@ def test_colmap_reads_binary_bundle(tmp_path: Path, colmap_data: dict) -> None:
             xyz = pose.rotation.matrix() @ point.xyz + pose.translation
             xy = xyz[:2] / xyz[2] * [fx, fy] + [cx, cy]
             assert np.allclose(xy, observation.xy)
+
+
+def test_colmap_source_resolution(tmp_path, colmap_data):
+    pycolmap = pytest.importorskip("pycolmap")
+    upright = tmp_path / "upright.jpg"
+    Image.new("RGB", (30, 20), "red").save(upright)
+    rotated = tmp_path / "rotated.jpg"
+    exif = Image.Exif()
+    exif[274] = 6
+    Image.new("RGB", (21, 31), "green").save(rotated, exif=exif)
+    path = tmp_path / "source.zip"
+    write_colmap_zip(path, **colmap_data, source_images=[upright, rotated])
+    with ZipFile(path) as archive:
+        assert archive.read("images/frame_000001.jpg") == upright.read_bytes()
+        archive.extractall(tmp_path)
+    model = pycolmap.Reconstruction(tmp_path / "sparse/0")
+    assert model.num_points3D() == 6
+    for image_id, image in model.images.items():
+        width, height = (30, 20) if image_id == 1 else (31, 21)
+        sx, sy = width / 3, height / 2
+        camera = model.cameras[image.camera_id]
+        assert (camera.width, camera.height) == (width, height)
+        with Image.open(tmp_path / "images" / image.name) as view:
+            assert view.size == (width, height)
+            assert view.getexif().get(274, 1) == 1
+        np.testing.assert_allclose(
+            camera.params, [4 * sx, 5 * sy, 1.5 * sx, sy]
+        )
+        pose = colmap_data["camera_to_world"][image_id - 1]
+        np.testing.assert_allclose(image.projection_center(), pose[:3, 3])
+        for observation in image.points2D:
+            point = model.points3D[observation.point3D_id]
+            xyz = pose[:3, :3].T @ (point.xyz - pose[:3, 3])
+            projected = camera.calibration_matrix() @ xyz
+            np.testing.assert_allclose(observation.xy, projected[:2] / xyz[2])
+            assert point.error < 1e-8
+
+
+@pytest.mark.parametrize("container_rotation", [False, True])
+def test_heic_orientation(tmp_path, monkeypatch, container_rotation):
+    heif = pytest.importorskip("pillow_heif", minversion="1.8")
+    from loopmap import load_image_sequence
+
+    heif.register_heif_opener()
+    if not container_rotation:
+        # Write an EXIF-only capture by disabling the encoder's irot tag.
+        monkeypatch.setattr(
+            "pillow_heif.as_plugin._get_orientation_for_encoder", lambda _: 1
+        )
+    source = tmp_path / "portrait.heic"
+    image = Image.new("RGB", (96, 64), "black")
+    image.paste("white", (0, 0, 48, 64))
+    exif = image.getexif()
+    exif[274] = 6
+    image.save(source, format="HEIF", exif=exif.tobytes())
+
+    sequence = load_image_sequence([source], long_side=48)
+    assert sequence.transforms[0].exif_orientation == 6
+    assert sequence.transforms[0].source_hw == (96, 64)
+    assert sequence.images.shape == (1, 3, 48, 32)
+    assert sequence.images[0, 0, 4, 16] > 0.9
+    assert sequence.images[0, 0, 44, 16] < 0.1
+
+    archive = tmp_path / "scene.zip"
+    write_colmap_zip(
+        archive,
+        camera_to_world=np.eye(4)[None],
+        intrinsics=np.eye(3)[None],
+        points=None,
+        max_points=0,
+        images=sequence.images.numpy(),
+        source_images=[source],
+    )
+    with ZipFile(archive) as bundle:
+        with Image.open(
+            io.BytesIO(bundle.read("images/frame_000001.jpg"))
+        ) as im:
+            assert im.size == (64, 96)
+            assert im.getexif().get(274, 1) == 1
+            assert im.getpixel((32, 8))[0] > 240
+            assert im.getpixel((32, 88))[0] < 15
 
 
 @pytest.mark.parametrize(("cap", "expected"), [(0, 0), (6, 4), (2, 2)])

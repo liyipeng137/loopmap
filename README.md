@@ -128,6 +128,17 @@ axes (+X right, +Y down, +Z forward), relative to the first view and up to a glo
 scale. See the [inference API](docs/api.md) for resize transforms, output shapes, checkpoint verification,
 and how to continue a loop after it has stopped.
 
+### Original-resolution COLMAP output
+
+Run LoopMap at a smaller resolution and export the oriented original images with matching PINHOLE cameras.
+
+```bash
+loopmap-infer-highres --checkpoint loopmap.safetensors --images frames/ \
+    --long-side 512 --accelerate low_vram --camera-early-stop --output scene/
+```
+
+For 1920×1440 photos this runs inference at 512×384 and writes 1920×1440 JPEGs to `scene/images/` with the matching reconstruction in `scene/sparse/0/`. See [full-resolution export](demo/README.md#full-resolution-colmap-scene) for HEIC, TSDF and reusing saved predictions.
+
 ### Optional camera stopping and TSDF initialization
 
 For multi-view inference, add `--camera-early-stop` to check camera stability alongside the latent stopping rule. Add `--tsdf-init` to fuse the predicted RGB-D views on the CPU and write a colored surface point cloud. Both options are off by default.

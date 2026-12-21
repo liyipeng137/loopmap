@@ -13,14 +13,20 @@ from zipfile import BadZipFile
 import numpy as np
 from numpy.lib.npyio import NpzFile
 
-from loopmap.cli._arguments import output_file
+from loopmap.cli._arguments import image_paths, output_file
 from loopmap.utils.colmap import write_colmap_zip
+from loopmap.utils.image import HEIF_SUFFIXES
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("input", type=Path, help="LoopMap reconstruction .npz")
     parser.add_argument("output", type=Path, help="destination .zip archive")
+    parser.add_argument(
+        "--source-images",
+        type=Path,
+        help="export original-resolution JPEGs using the saved frame names",
+    )
     parser.add_argument(
         "--tsdf-init",
         action="store_true",
@@ -48,15 +54,29 @@ def main() -> None:
         with data:
             geometry = "depth" if args.tsdf_init else "points"
             required = ("camera_to_world", "intrinsics", geometry, "images")
+            if args.source_images is not None:
+                required += ("frames",)
             missing = [key for key in required if key not in data.files]
             if missing:
                 raise ValueError(
                     f"NPZ is missing required arrays: {', '.join(missing)}"
                 )
+            sources = None
+            if args.source_images is not None:
+                paths = image_paths(
+                    args.source_images, extra_suffixes=HEIF_SUFFIXES
+                )
+                by_name = {path.name: path for path in paths}
+                sources = []
+                for name in data["frames"]:
+                    if name not in by_name:
+                        raise ValueError(f"missing source image: {name}")
+                    sources.append(by_name[name])
             write_colmap_zip(
                 args.output,
                 max_points=args.max_points,
                 images=data["images"],
+                source_images=sources,
                 camera_to_world=data["camera_to_world"],
                 intrinsics=data["intrinsics"],
                 points=None if args.tsdf_init else data["points"],

@@ -74,6 +74,12 @@ from loopmap.models.weight_quantization import (
     has_w8a16_weights,
 )
 from loopmap.utils.camera import pixel_rays
+from loopmap.utils.image import (
+    map_images,
+    oriented_rgb,
+    register_heif_if_needed,
+    save_jpeg,
+)
 
 StoppingOptions = AdaptiveStoppingConfig | Mapping[str, Any] | Literal[False]
 ResizePolicy = Literal["strict", "stretch"]
@@ -132,52 +138,59 @@ def load_image_sequence(
     long_side: int = 512,
     patch_size: int = 16,
     resize_policy: ResizePolicy = "strict",
+    source_jpegs: Sequence[Path | None] | None = None,
 ) -> ImageSequence:
     """Load EXIF-oriented RGB images and preserve their resize transforms.
 
     All frames use the first frame's inference grid. By default oriented
     source aspect ratios must match to within 1%; use ``"stretch"`` to
     explicitly allow different ratios. Frame order follows ``paths``.
+    Optional ``source_jpegs`` destinations save the same oriented pixels at
+    source resolution before resizing. None entries skip JPEG encoding.
     """
-    from PIL import Image, ImageOps
+    from PIL import Image
 
     if not paths:
         raise ValueError("no images given")
     if resize_policy not in ("strict", "stretch"):
         raise ValueError("resize_policy must be 'strict' or 'stretch'.")
-    transforms = []
-    frames = []
-    size_hw = None
-    for path in map(Path, paths):
-        with Image.open(path) as source:
-            exif_orientation = source.getexif().get(274, 1)
-            image = ImageOps.exif_transpose(source).convert("RGB")
-            if size_hw is None:
-                ratio = image.width / image.height
-                size_hw = inference_size_hw(
-                    image.height,
-                    image.width,
-                    long_side=long_side,
-                    patch_size=patch_size,
-                )
-            elif resize_policy == "strict" and not math.isclose(
-                ratio, image.width / image.height, rel_tol=0.01
-            ):
-                raise ValueError(
-                    f"{path} differs in aspect ratio from the first image; "
-                    "prepare a common crop or set resize_policy='stretch'."
-                )
-            transforms.append(
-                ImageTransform(
-                    path, (image.height, image.width), size_hw, exif_orientation
-                )
+    if source_jpegs is not None and len(source_jpegs) != len(paths):
+        raise ValueError("source_jpegs must have one entry per image")
+
+    register_heif_if_needed(paths)
+    with Image.open(paths[0]) as source:
+        first, first_orientation = oriented_rgb(source)
+    ratio = first.width / first.height
+    size_hw = inference_size_hw(
+        first.height, first.width, long_side=long_side, patch_size=patch_size
+    )
+    frames = np.empty((len(paths), 3, *size_hw), dtype=np.float32)
+
+    def load_frame(index: int) -> ImageTransform:
+        path = Path(paths[index])
+        if index == 0:
+            image, orientation = first, first_orientation
+        else:
+            with Image.open(path) as source:
+                image, orientation = oriented_rgb(source)
+        if resize_policy == "strict" and not math.isclose(
+            ratio, image.width / image.height, rel_tol=0.01
+        ):
+            raise ValueError(
+                f"{path} differs in aspect ratio from the first image; "
+                "prepare a common crop or set resize_policy='stretch'."
             )
-            image = image.resize(
-                (size_hw[1], size_hw[0]), Image.Resampling.BICUBIC
-            )
-            frames.append(np.asarray(image, dtype=np.float32) / 255.0)
-    images = torch.from_numpy(np.stack(frames)).permute(0, 3, 1, 2).contiguous()
-    return ImageSequence(images, tuple(transforms))
+        if source_jpegs is not None and source_jpegs[index] is not None:
+            save_jpeg(image, source_jpegs[index])
+        resized = image.resize(size_hw[::-1], Image.Resampling.BICUBIC)
+        rgb = np.asarray(resized, dtype=np.float32) / 255.0
+        frames[index] = rgb.transpose(2, 0, 1)
+        return ImageTransform(
+            path, (image.height, image.width), size_hw, orientation
+        )
+
+    transforms = map_images(load_frame, range(len(paths)))
+    return ImageSequence(torch.from_numpy(frames), tuple(transforms))
 
 
 def load_images(

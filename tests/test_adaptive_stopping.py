@@ -19,7 +19,8 @@ Summary of tests in this file:
   its first pass below the cutoff (with patience), gives max_steps to the
   samples that never stopped, keeps each sample's endpoint, and computes no
   signal once every sample has stopped.
-- Camera stopping needs two stable changes and a bounded latent residual.
+- Camera stopping needs three consecutive stable changes and a bounded
+  latent residual.
   Each sample gets its own final pass, ignoring arbitrary scene scale.
 
 The loop that applies the rule is `LoopMap.forward`, tested in test_loopmap.py.
@@ -143,17 +144,17 @@ def test_adaptive_stopping_decides_and_selects_endpoints() -> None:
 
 
 def test_camera_stopping_is_per_sample():
-    config = AdaptiveStoppingConfig(camera_early_stop=True, max_steps=8)
-    rule = AdaptiveStopping(config, 6, torch.device("cpu"))
-    latent = torch.zeros(6, 3, 4, 2)
-    pose = torch.zeros(6, 3, 9)
+    config = AdaptiveStoppingConfig(camera_early_stop=True, max_steps=11)
+    rule = AdaptiveStopping(config, 7, torch.device("cpu"))
+    latent = torch.zeros(7, 3, 4, 2)
+    pose = torch.zeros(7, 3, 9)
     pose[..., 6] = 1
     pose[..., 7:] = 1
-    for step in range(1, 9):
-        increments = torch.full((6,), 0.2)  # latent signal 0.4
+    for step in range(1, config.max_steps + 1):
+        increments = torch.full((7,), 0.2)  # latent signal 0.4
         increments[4] = 0.5  # above the camera gate
-        if step >= 5:
-            increments[5] = 0.3  # too fast a rise at step 5 only
+        if step >= 6:
+            increments[5] = 0.3  # too fast a rise at step 6 only
         latent = latent + increments[:, None, None, None]
         rule.update(latent, 2, step)
         if rule.camera.needs_camera(step):
@@ -161,6 +162,8 @@ def test_camera_stopping_is_per_sample():
             pose[1, 1, 3] = step * 0.01  # rotation changes
             pose[2, 1, 1] = step**2 * 0.1  # path changes
             pose[3, :, 7] = 1 + step * 0.02  # focal changes
+            if step >= 6:
+                pose[6, :, 7] = 1.02  # interrupt two stable changes
             rule.camera.observe(pose, rule.signals)
-    assert rule.stop_steps.tolist() == [6, 8, 8, 8, 8, 7]
-    assert rule.stopped.tolist() == [True, False, False, False, False, True]
+    assert rule.stop_steps.tolist() == [7, 11, 11, 11, 11, 8, 10]
+    assert torch.where(rule.stopped)[0].tolist() == [0, 5, 6]

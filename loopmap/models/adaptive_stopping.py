@@ -286,6 +286,7 @@ class CameraStability:
         self.enabled = config.camera_early_stop and config.cutoff > 0
         self._previous_camera: tuple[Tensor, Tensor, Tensor] | None = None
         self._previous_stable: Tensor | None = None
+        self._previous_two_stable: Tensor | None = None
         self.pending: Tensor | None = None
 
     def needs_camera(self, step: int) -> bool:
@@ -296,7 +297,7 @@ class CameraStability:
     def observe(
         self, pose: Tensor, signals: Sequence[Tensor] | Sequence[float]
     ) -> None:
-        """Schedule the next pass as the endpoint after two stable changes.
+        """Schedule the next pass after three consecutive stable changes.
 
         Based on KevinXu02/faster-loopmap (cameras.py). The gate uses RMS
         rotation, normalized camera displacement and log focal change per
@@ -315,14 +316,16 @@ class CameraStability:
                 & ((p - previous[1]).square().sum(-1).mean(1) < 0.005**2)
                 & ((f - previous[2]).square().mean((1, 2)) < 0.005**2)
             )
-            if self._previous_stable is not None:
+            if self._previous_two_stable is not None:
                 signal = signals[-1]
                 self.pending = (
-                    self._previous_stable
+                    self._previous_two_stable
                     & stable
                     & (signal <= 0.8)
                     & (signal <= 1.1 * signals[-2])
                 )
+            if self._previous_stable is not None:
+                self._previous_two_stable = self._previous_stable & stable
             self._previous_stable = stable
 
 

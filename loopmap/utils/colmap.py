@@ -11,6 +11,7 @@ from __future__ import annotations
 import io
 import operator
 import struct
+from collections.abc import Sequence
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
@@ -20,6 +21,7 @@ from PIL import Image
 from scipy.spatial.transform import Rotation
 
 from .export import write_ply
+from .image import oriented_rgb, register_heif_if_needed, save_jpeg
 
 _IMAGE_POINT = np.dtype([("xy", "<f8", (2,)), ("id", "<u8")])
 _POINT_FIELDS = [
@@ -142,6 +144,25 @@ def _validate_inputs(
     return max_points
 
 
+def _write_source_jpeg(
+    out: ZipFile, name: str, path: str | Path
+) -> tuple[int, int]:
+    """Return the dimensions of the oriented pixels written to the archive."""
+    with Image.open(path) as source:
+        if (
+            source.format == "JPEG"
+            and source.mode == "RGB"
+            and source.getexif().get(274, 1) == 1
+        ):
+            out.write(path, name, ZIP_STORED)
+            return source.size
+        image, _ = oriented_rgb(source)
+    with io.BytesIO() as jpeg:
+        save_jpeg(image, jpeg)
+        out.writestr(name, jpeg.getvalue(), ZIP_STORED)
+    return image.size
+
+
 def write_colmap_zip(
     path: str | Path,
     *,
@@ -154,14 +175,18 @@ def write_colmap_zip(
     keep_mask: np.ndarray | None = None,
     filter_black: bool = False,
     filter_white: bool = False,
+    source_images: Sequence[str | Path] | None = None,
 ) -> None:
-    """Write a ZIP with ``sparse/0/*.bin`` and the corresponding PNG images.
+    """Write a ZIP with ``sparse/0/*.bin`` and the corresponding images.
 
     ``images`` is normalized RGB (V, 3, H, W), ``points`` is (V, H, W, 3),
     ``camera_to_world`` is (V, 4, 4), and ``intrinsics`` is (V, 3, 3). The
     optional boolean ``keep_mask`` selects pixels in (V, H, W). Poses must
     be rigid SE(3) transforms and intrinsics standard zero-skew pinhole K.
-    World poses and scale are preserved at inference resolution. At most
+    By default the images are inference-resolution PNGs. With ``source_images``,
+    supply the uncropped originals in inference order. The export uses oriented
+    JPEGs and maps both intrinsics and observations to each source grid.
+    World poses and scale are preserved. At most
     ``max_points`` eligible pixels are sampled, balanced across views as far as
     their available pixels allow. Nonfinite colors are black in the PNG and
     are not used for points. Each pixel sample has one source observation.
@@ -169,8 +194,10 @@ def write_colmap_zip(
     Supply ``tsdf_depth`` (V, H, W) instead of ``points`` to fuse Z-depth.
     The resulting points have empty tracks and are also saved in points3D.ply.
     """
-    if (points is None) == (tsdf_depth is None):
+    if points is not None and tsdf_depth is not None:
         raise ValueError("supply exactly one of points or tsdf_depth")
+    if points is None and tsdf_depth is None and max_points != 0:
+        raise ValueError("points or tsdf_depth required unless max_points=0")
     if tsdf_depth is not None and (
         keep_mask is not None or filter_black or filter_white
     ):
@@ -181,6 +208,10 @@ def write_colmap_zip(
         camera_to_world, intrinsics, points, images, keep_mask, max_points
     )
     views, _, height, width = images.shape
+    if source_images is not None:
+        if len(source_images) != views:
+            raise ValueError("expected one source image per view")
+        register_heif_if_needed(source_images)
 
     # COLMAP writes a world-to-camera quaternion in (w, x, y, z) order.
     rotation = camera_to_world[:, :3, :3].transpose(0, 2, 1).astype(np.float64)
@@ -231,22 +262,29 @@ def write_colmap_zip(
             count = 0
             for index in range(views):
                 image_id = index + 1
-                name = f"frame_{image_id:06d}.png"
-                fx, fy = intrinsics[index, (0, 1), (0, 1)]
-                cx, cy = intrinsics[index, :2, 2]
-                # LoopMap samples integer pixel centers; COLMAP centers its
-                # first pixel at (0.5, 0.5). Shift both K and observations.
+                name = f"frame_{image_id:06d}"
+                export_width, export_height = width, height
+                if source_images is None:
+                    name += ".png"
+                else:
+                    name += ".jpg"
+                    export_width, export_height = _write_source_jpeg(
+                        out, f"images/{name}", source_images[index]
+                    )
+                # Shift to COLMAP's corner origin before undoing the resize.
+                # Patch alignment may round the two axes differently.
+                scale = np.array([export_width / width, export_height / height])
+                focal = intrinsics[index, (0, 1), (0, 1)] * scale
+                center = (intrinsics[index, :2, 2].astype(float) + 0.5) * scale
                 cameras.write(
                     struct.pack(
                         "<iiQQ4d",
                         image_id,
                         1,
-                        width,
-                        height,
-                        fx,
-                        fy,
-                        cx + 0.5,
-                        cy + 0.5,
+                        export_width,
+                        export_height,
+                        *focal,
+                        *center,
                     )
                 )
                 image_records.write(
@@ -275,16 +313,19 @@ def write_colmap_zip(
                     )
                 )
                 image_records.write(name.encode("ascii") + b"\0")
-                rgb = images[index].transpose(1, 2, 0)
-                rgb = np.where(
-                    np.isfinite(rgb).all(axis=2, keepdims=True), rgb, 0
-                )
-                rgb8 = (np.clip(rgb, 0, 1) * 255).round().astype(np.uint8)
-                with io.BytesIO() as png:
-                    Image.fromarray(rgb8).save(png, format="PNG")
-                    out.writestr(f"images/{name}", png.getvalue(), ZIP_STORED)
-
                 budget = quotas[index]
+                if source_images is None or budget:
+                    rgb = images[index].transpose(1, 2, 0)
+                    rgb = np.where(
+                        np.isfinite(rgb).all(axis=2, keepdims=True), rgb, 0
+                    )
+                    rgb8 = (np.clip(rgb, 0, 1) * 255).round().astype(np.uint8)
+                if source_images is None:
+                    with io.BytesIO() as png:
+                        Image.fromarray(rgb8).save(png, format="PNG")
+                        out.writestr(
+                            f"images/{name}", png.getvalue(), ZIP_STORED
+                        )
                 if not budget:
                     image_records.write(struct.pack("<Q", 0))
                     continue
@@ -300,7 +341,7 @@ def write_colmap_zip(
                 image_records.write(struct.pack("<Q", n))
                 pixels = np.empty(n, dtype=_IMAGE_POINT)
                 y, x = np.divmod(selected, width)
-                pixels["xy"] = np.stack([x + 0.5, y + 0.5], axis=1)
+                pixels["xy"] = np.stack([x + 0.5, y + 0.5], axis=1) * scale
                 pixels["id"] = np.arange(count + 1, count + n + 1)
                 image_records.write(pixels.tobytes())
 
@@ -313,7 +354,7 @@ def write_colmap_zip(
                 )
                 with np.errstate(over="ignore", invalid="ignore"):
                     projected = xyz_cam[:, :2] / xyz_cam[:, 2:]
-                    projected = projected * [fx, fy] + [cx + 0.5, cy + 0.5]
+                    projected = projected * focal + center
                     error = np.linalg.norm(projected - pixels["xy"], axis=1)
                 if not np.isfinite(error).all():
                     raise ValueError(

@@ -14,7 +14,8 @@ python -m pip install --force-reinstall --no-deps dist/*.whl
 Use a fresh `dist/` so old versions cannot be confused with the current build.
 The default `python -m build` builds a wheel from the generated sdist. Outside
 of the checkout, verify `loopmap-demo --help`, `loopmap-infer --help`,
-`loopmap-export-colmap --help`, and `loopmap-benchmark-memory --help`. Extract
+`loopmap-infer-highres --help`, `loopmap-export-colmap --help`, and
+`loopmap-benchmark-memory --help`. Extract
 and test the sdist separately to check that its CLI scripts and tests are
 complete. The `colmap-test` extra enables the real binary-reader round trip.
 

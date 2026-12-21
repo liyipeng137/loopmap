@@ -158,16 +158,16 @@ def test_camera_stop_survives_continuation(tiny_model, monkeypatch, accelerate):
 
     monkeypatch.setattr(tiny_model.camera_head, "forward", stable_camera)
     images = _images()
-    # A long patience makes steps 3–5 camera-only on chunked schedules.
+    # A long patience makes steps 3–6 camera-only on chunked schedules.
     options = {"camera_early_stop": True, "patience": 8}
     whole = mapper.loop(images, max_steps=9, adaptive_stopping=options)
-    assert whole.stop_step == whole.executed_steps == 6
-    assert len(calls) == 4  # camera only at 3, 4, 5 and full output at 6
+    assert whole.stop_step == whole.executed_steps == 7
+    assert len(calls) == 5  # camera only at 3–6 and full output at 7
     if accelerate != "off":
-        assert calls[:3] == [tiny_model.patch_token_start] * 3
-        assert calls[3] > tiny_model.patch_token_start
+        assert calls[:4] == [tiny_model.patch_token_start] * 4
+        assert calls[4] > tiny_model.patch_token_start
 
-    for split in (4, 5):
+    for split in (4, 5, 6):
         part = mapper.loop(
             images,
             max_steps=split,
@@ -176,7 +176,7 @@ def test_camera_stop_survives_continuation(tiny_model, monkeypatch, accelerate):
         )
         assert not part.stopped
         rest = mapper.loop(resume=part.state, max_steps=9)
-        assert rest.stopped and rest.stop_step == 6
+        assert rest.stopped and rest.stop_step == 7
         assert rest.signals == whole.signals
         torch.testing.assert_close(rest.primary.depth, whole.primary.depth)
 

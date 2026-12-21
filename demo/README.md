@@ -74,6 +74,28 @@ Extract the archive and open `sparse/0` in COLMAP with `images/` as the image di
 - `--max-points` is a global cap distributed as evenly across views as available observations allow (`--max-points 0` keeps only cameras and images).
 - Pixel samples have one source-pixel observation. With `--tsdf-init`, `--max-points` specifies the fused point count (default 200,000). The archive includes the same XYZ and RGB in `sparse/0/points3D.bin` and `sparse/0/points3D.ply`. Fused points have empty tracks because they have no individual source observation.
 
+### Full-resolution COLMAP scene
+
+```bash
+# Install the optional HEIC decoder and TSDF fusion dependencies.
+python -m pip install -e ".[heic,tsdf]"
+
+loopmap-infer-highres --images frames/ --checkpoint loopmap.safetensors \
+    --output scene-high/ --long-side 512 --accelerate low_vram \
+    --camera-early-stop --tsdf-init
+
+# Reuse an existing NPZ with its original photos.
+loopmap-export-colmap scene.npz scene-high.zip --source-images frames/
+```
+
+The first command accepts an image directory and writes a new or empty scene directory. Omit `--checkpoint` to load `facebook/loopmap`. The same command is available as `python -m loopmap.cli.infer_highres` from a checkout.
+
+The inference grid follows `--long-side` and `--resize-policy`. The export uses each photo's oriented dimensions. Upright RGB JPEGs are copied unchanged. Other formats become quality-95 JPEGs. HEIC and HEIF inputs use the container orientation or the EXIF fallback. The loader decodes each HEIC once for inference and export.
+
+The scene contains `images/frame_000001.jpg`, … and `sparse/0/*.bin`. Camera intrinsics and 2D observations use the original image grid. Pixel samples and TSDF fusion use the inference grid. Use `--max-points` for pixel samples (default 100,000, zero for cameras and images only), or `--tsdf-init --tsdf-max-points 200000` for matching fused points in `points3D.bin` and `points3D.ply`.
+
+The second command looks up the original files by the NPZ's `frames` names, in saved order. Supply the same uncropped images used for inference. Add `--tsdf-init` to fuse the saved depth. Without `--source-images`, the ZIP retains its usual inference-resolution PNGs.
+
 ## Offline keyframe SLAM
 
 LoopMap performs offline reconstruction on uniformly strided keyframes and interpolates a trajectory for the remaining frames (only keyframes have reconstructed depth). See [SLAM timing, budgets, and exports](../docs/slam.md) for endpoint-aware stride rules, budget overrides, and video timestamp handling.

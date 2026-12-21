@@ -9,6 +9,8 @@
 - Invalid CLI inputs fail before inference, decoder work, or output writes.
 - Video capture is released on decoder and frame-write errors.
 - Tiny CPU inference writes usable NPZ/PLY and converts to a COLMAP bundle.
+- High-resolution export decodes HEIC once, preserves TSDF geometry and
+  matches original images by frame name when reusing a saved NPZ.
 - TSDF initialization keeps the NPZ dense and gives PLY and COLMAP the same
   fused world points, with no synthetic observations.
 - PLY filtering skips nonfinite samples and handles an empty result.
@@ -22,6 +24,7 @@ import struct
 import sys
 from argparse import Namespace
 from pathlib import Path
+from unittest.mock import Mock
 from zipfile import ZipFile
 
 import cv2
@@ -29,7 +32,13 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from loopmap.cli import benchmark_memory, demo, export_colmap, infer
+from loopmap.cli import (
+    benchmark_memory,
+    demo,
+    export_colmap,
+    infer,
+    infer_highres,
+)
 from loopmap.inference import LoopMapper
 from loopmap.utils.export import point_cloud, write_ply
 from loopmap.utils.sky import (
@@ -229,6 +238,80 @@ def test_inference_and_export(tmp_path, tiny_model, monkeypatch, capsys):
     assert summary["files"] == ["K_stop.npz"]
 
 
+def test_highres_heic_single_decode(tmp_path, monkeypatch, tiny_model):
+    heif = pytest.importorskip("pillow_heif", minversion="1.8")
+    heif.register_heif_opener()
+    images = tmp_path / "frames"
+    images.mkdir()
+    for name, value in (("c", 210), ("a", 30), ("b", 120)):
+        source = Image.new("RGB", (64, 32), (value,) * 3)
+        exif = source.getexif()
+        exif[274] = 6
+        source.save(images / f"{name}.heic", exif=exif.tobytes())
+
+    opened = []
+    original_open = Image.open
+
+    def track_open(path, *args, **kwargs):
+        if isinstance(path, Path) and path.suffix == ".heic":
+            opened.append(path.name)
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Image, "open", track_open)
+    mapper = LoopMapper(tiny_model, "cpu")
+    monkeypatch.setattr(LoopMapper, "from_pretrained", lambda **kw: mapper)
+    loop = Mock(wraps=mapper.loop)
+    monkeypatch.setattr(mapper, "loop", loop)
+    output = tmp_path / "scene"
+    _run(
+        infer_highres,
+        monkeypatch,
+        "--images",
+        images,
+        "--output",
+        output,
+        "--long-side",
+        32,
+        "--steps",
+        1,
+        "--device",
+        "cpu",
+    )
+    assert sorted(opened) == ["a.heic", "b.heic", "c.heic"]
+    inputs = loop.call_args.args[0]
+    assert inputs.shape == (3, 3, 32, 16)
+    for i, value in enumerate([30, 120, 210]):
+        assert abs(inputs[i].mean().item() * 255 - value) < 5
+        with Image.open(output / f"images/frame_{i + 1:06d}.jpg") as view:
+            assert view.size == (32, 64)
+            assert abs(view.getpixel((0, 0))[0] - value) < 5
+
+
+def test_export_colmap_matches_source_frames(tmp_path, monkeypatch):
+    images = tmp_path / "photos"
+    images.mkdir()
+    for name in ("a.jpg", "b.jpg", "unused.jpg"):
+        color = "red" if name == "a.jpg" else "blue"
+        Image.new("RGB", (60, 30), color).save(images / name)
+    saved = tmp_path / "scene.npz"
+    np.savez(
+        saved,
+        images=np.zeros((2, 3, 16, 32)),
+        frames=["b.jpg", "a.jpg"],
+        camera_to_world=np.stack([np.eye(4)] * 2),
+        intrinsics=np.stack([np.eye(3)] * 2),
+        points=np.zeros((2, 16, 32, 3)),
+    )
+    output = tmp_path / "high.zip"
+    _run(export_colmap, monkeypatch, saved, output, "--source-images", images)
+    with ZipFile(output) as archive:
+        for i, name in enumerate(("b.jpg", "a.jpg"), 1):
+            assert (
+                archive.read(f"images/frame_{i:06d}.jpg")
+                == (images / name).read_bytes()
+            )
+
+
 def test_tsdf_inference_and_colmap(tmp_path, monkeypatch):
     pytest.importorskip("open3d")
     import torch
@@ -239,7 +322,7 @@ def test_tsdf_inference_and_colmap(tmp_path, monkeypatch):
     images = tmp_path / "frames"
     images.mkdir()
     for i in range(6):
-        Image.new("RGB", (64, 64), "red").save(images / f"{i}.png")
+        Image.new("RGB", (240, 240), "red").save(images / f"{i}.png")
     poses = torch.eye(4).repeat(6, 1, 1)
     poses[:, 0, 3] = 2 * torch.arange(6)
     k = torch.tensor([[70.0, 0, 31.5], [0, 70, 31.5], [0, 0, 1]])
@@ -307,6 +390,43 @@ def test_tsdf_inference_and_colmap(tmp_path, monkeypatch):
     )
     assert vertices == [r[1:7] for r in records]
     assert vertices[0][3:] == (255, 0, 0)
+
+    high = tmp_path / "high"
+    _run(
+        infer_highres,
+        monkeypatch,
+        "--checkpoint",
+        "unused",
+        "--images",
+        images,
+        "--output",
+        high,
+        "--long-side",
+        64,
+        "--camera-early-stop",
+        "--max-steps",
+        12,
+        "--tsdf-init",
+        "--tsdf-max-points",
+        1000,
+        "--device",
+        "cpu",
+    )
+    with Image.open(high / "images/frame_000001.jpg") as image:
+        assert image.size == (240, 240)
+    cameras = (high / "sparse/0/cameras.bin").read_bytes()
+    assert struct.unpack_from("<iiQQ4d", cameras, 8) == (
+        1,
+        1,
+        240,
+        240,
+        262.5,
+        262.5,
+        120,
+        120,
+    )
+    assert (high / "sparse/0/points3D.ply").read_bytes() == ply
+    assert (high / "sparse/0/points3D.bin").read_bytes() == raw
 
 
 def test_colmap_cli_reports_missing_keys(tmp_path, monkeypatch, capsys):

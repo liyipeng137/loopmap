@@ -31,6 +31,7 @@ Weights = "https://huggingface.co/facebook/loopmap"
 [project.scripts]
 loopmap-demo = "loopmap.cli.demo:main"
 loopmap-infer = "loopmap.cli.infer:main"
+loopmap-infer-highres = "loopmap.cli.infer_highres:main"
 loopmap-export-colmap = "loopmap.cli.export_colmap:main"
 loopmap-benchmark-memory = "loopmap.cli.benchmark_memory:main"
 
@@ -40,6 +41,7 @@ demo = ["gradio>=6", "trimesh", "onnxruntime"]
 dev = ["pytest", "pre-commit", "ruff==0.16.10", "trimesh"]
 colmap-test = ["pycolmap>=3.12"]
 tsdf = ["open3d==0.19.0"]
+heic = ["pillow-heif>=1.8"]
 mlx = ["mlx>=0.20"]
 
 [tool.setuptools.dynamic]
