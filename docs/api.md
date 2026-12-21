@@ -35,6 +35,14 @@ For one decoded pass:
 
 Decoded tensors are FP32 on the mapper's device. `Reconstruction.to_numpy()` copies CUDA outputs to CPU. Call it only for results you need on the host. For CLI output names and format details see the [README](../README.md).
 
+## Camera stability early stopping
+
+For multi-view inputs, opt in with `mapper.loop(images, max_steps=12, adaptive_stopping={"camera_early_stop": True})`. The original latent RMSE rule can still stop immediately. The optional check follows the [Faster LoopMap camera stability criterion](https://github.com/KevinXu02/faster-loopmap/blob/347750f1e09611285a63b9d17f44d63b05a1c5cb/faster_loopmap/cameras.py#L11-L61).
+
+From pass 3, LoopMap reads the camera head without decoding intermediate depth. On passes 5 through 31, both of the last two camera changes must have RMS rotation below 0.15°, normalized camera centre displacement below 0.005 and log focal change below 0.005. The latent residual must be at most 0.8 and at most 1.1 times the preceding residual. When these conditions hold, the next pass supplies the final cameras and depth within the existing pass limit. The earliest camera-based endpoint is pass 6.
+
+This option preserves the attention backend, memory offload and requested intermediate outputs. It uses the final pass directly without averaging cameras. Stable cameras can precede depth convergence, so compare geometry on your data before enabling it for a batch. The default is off. Setting `cutoff=0` disables both stopping rules.
+
 ## Fixed steps and continuation
 
 Use `mapper.loop(images, max_steps=8, adaptive_stopping=False)` to run exactly eight passes. A mapping of `AdaptiveStoppingConfig` fields remains supported; an explicit `max_steps` overrides the bound in a config. `decode_steps` uses one-based absolute pass indices. Requested passes can extend execution past `stop_step`; `executed_steps` reports the actual extent.

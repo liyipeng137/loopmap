@@ -346,9 +346,9 @@ class LoopMap(nn.Module):
         (``refine_latent_once``); the stopping rule (`AdaptiveStopping`)
         compares consecutive latent states, and a sample stops at the first pass
         whose signal stays below ``stopping.cutoff`` for ``stopping.patience``
-        transitions, else at ``stopping.max_steps`` (default rule:
-        ``AdaptiveStoppingConfig()``). Only the passes that are needed are
-        decoded (``decode_refinement``): each sample's stop pass and every pass
+        transitions, else at ``stopping.max_steps``. With ``camera_early_stop``
+        enabled, stable cameras can also request a final pass. Depth is
+        decoded only at each sample's stop pass and the requested passes
         in ``decode_steps``. The loop exits once every sample has stopped and
         every requested pass is decoded. ``cutoff=0`` never fires (the signal is
         non-negative): exactly ``max_steps`` passes.
@@ -392,10 +392,15 @@ class LoopMap(nn.Module):
                 sequence_parallel=self.sequence_parallel_inference,
             )
 
-            if is_endpoint or step in decode:
-                endpoint = self.decode_refinement(
-                    images, outputs, patch_token_start
-                )
+            endpoint = self.decode_step(
+                images,
+                outputs,
+                patch_token_start,
+                adaptive_stopping,
+                step,
+                decode=is_endpoint or step in decode,
+            )
+            if endpoint is not None:
                 if step in decode:
                     decoded[step] = endpoint
                 if is_endpoint:
@@ -565,6 +570,56 @@ class LoopMap(nn.Module):
         next_latent_state = final_features[..., self.embed_dim :]
         return outputs, self.patch_token_start, next_latent_state
 
+    def decode_step(
+        self,
+        images: torch.Tensor,
+        outputs: list[torch.Tensor | None],
+        patch_token_start: int,
+        stopping: AdaptiveStopping,
+        step: int,
+        *,
+        decode: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """Share camera predictions between stopping and requested outputs."""
+        endpoint = None
+        if decode:
+            endpoint = self.decode_refinement(
+                images, outputs, patch_token_start
+            )
+        if stopping.needs_camera(step) and (
+            images.shape[1] > 1 or self.sequence_parallel_inference is not None
+        ):
+            pose = (
+                endpoint[0]
+                if endpoint is not None
+                else self._decode_cameras(images, outputs, patch_token_start)
+            )
+            stopping.observe_cameras(pose)
+        return endpoint
+
+    def _decode_cameras(
+        self,
+        images: torch.Tensor,
+        outputs: list[torch.Tensor | None],
+        patch_token_start: int,
+    ) -> torch.Tensor:
+        """Read only the camera and register tokens, including sharded views."""
+        sp = self.sequence_parallel_inference
+        with torch.autocast(device_type=images.device.type, enabled=False):
+            if sp is not None:
+                final_tokens = outputs[-1]
+                if final_tokens is None:
+                    raise ValueError("CameraHead requires the final layer.")
+                local_special = (
+                    final_tokens[:, :, :patch_token_start]
+                    .to(images.device)
+                    .contiguous()
+                )
+                outputs = [sp.gather_views(local_special)]
+            return self.camera_head(
+                outputs, patch_token_start=patch_token_start
+            )
+
     def decode_refinement(
         self,
         images: torch.Tensor,
@@ -574,27 +629,8 @@ class LoopMap(nn.Module):
         """Decode camera pose encodings ``(B, F, 9)`` and depth
         ``(B, F, H, W)`` from one pass."""
         sp = self.sequence_parallel_inference
+        pose_endpoint = self._decode_cameras(images, outputs, patch_token_start)
         with torch.autocast(device_type=images.device.type, enabled=False):
-            if sp is not None:
-                final_tokens = outputs[-1]
-                if final_tokens is None:
-                    raise ValueError(
-                        "Aggregator did not cache the final layer, which "
-                        "CameraHead needs."
-                    )
-                local_special = (
-                    final_tokens[:, :, :patch_token_start]
-                    .to(images.device)
-                    .contiguous()
-                )
-                all_special = sp.gather_views(local_special)
-                pose_endpoint = self.camera_head(
-                    [all_special], patch_token_start=patch_token_start
-                )
-            else:
-                pose_endpoint = self.camera_head(
-                    outputs, patch_token_start=patch_token_start
-                )
             depth_endpoint = self.dense_head(
                 outputs,
                 images=images,

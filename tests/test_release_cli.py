@@ -9,7 +9,7 @@
 - Invalid CLI inputs fail before inference, decoder work, or output writes.
 - Video capture is released on decoder and frame-write errors.
 - Tiny CPU inference writes usable NPZ/PLY and converts to a COLMAP bundle.
-- High-resolution inference passes through adaptive and fixed iteration limits.
+- High-resolution inference passes through camera stopping and step limits.
 - Parallel HEIC export decodes each file once and keeps RGB and view order.
 - EPO reuse skips the network and forwards the camera, FOV and offload settings.
 - PLY filtering skips nonfinite samples and handles an empty result.
@@ -56,9 +56,15 @@ def _run(command, monkeypatch, *args):
     ("command", "extra", "message"),
     [
         (infer, ["--steps", "0"], "positive integer"),
+        (infer, ["--steps", "8", "--camera-early-stop"], "not allowed"),
         (infer, ["--video-every", "0"], "positive integer"),
         (infer, [], "video file not found"),
         (infer_highres, ["--max-steps", "0"], "positive integer"),
+        (
+            infer_highres,
+            ["--steps", "8", "--camera-early-stop"],
+            "cannot be combined with --steps",
+        ),
         (infer_highres, ["--epo-fov-mode", "shared"], "EPO options require"),
         (
             infer_highres,
@@ -249,14 +255,18 @@ def test_inference_and_export(tmp_path, tiny_model, monkeypatch, capsys):
 
 
 @pytest.mark.parametrize(
-    ("option", "loop_kwargs"),
+    ("options", "loop_kwargs"),
     [
-        ("--max-steps", {"max_steps": 2}),
-        ("--steps", {"max_steps": 2, "adaptive_stopping": False}),
+        (["--max-steps", 2], {"max_steps": 2, "adaptive_stopping": None}),
+        (["--steps", 2], {"max_steps": 2, "adaptive_stopping": False}),
+        (
+            ["--max-steps", 8, "--camera-early-stop"],
+            {"max_steps": 8, "adaptive_stopping": {"camera_early_stop": True}},
+        ),
     ],
 )
 def test_highres_loop_limits(
-    tmp_path, tiny_model, monkeypatch, option, loop_kwargs
+    tmp_path, tiny_model, monkeypatch, options, loop_kwargs
 ):
     images = tmp_path / "images"
     images.mkdir()
@@ -280,8 +290,7 @@ def test_highres_loop_limits(
         output,
         "--long-side",
         16,
-        option,
-        2,
+        *options,
         "--device",
         "cpu",
     )

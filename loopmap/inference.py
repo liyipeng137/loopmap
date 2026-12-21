@@ -473,7 +473,9 @@ class LoopMapper:
         requested pass is decoded and the stopping rule has decided (or
         ``max_steps``). Without ``decode_steps`` the loop exits at ``K_stop``.
 
-        The stopping rule is the latent-token RMSE rule. Pass an
+        The default rule uses latent-token RMSE. Set
+        ``adaptive_stopping={"camera_early_stop": True}`` to also check
+        camera stability and finish one pass after it settles. Pass an
         ``AdaptiveStoppingConfig`` or a mapping of its fields to customize it;
         an explicit ``max_steps`` overrides the config's bound (default 32).
         Use ``adaptive_stopping=False`` for exactly ``max_steps`` passes.
@@ -622,10 +624,16 @@ class LoopMapper:
                 sequence_parallel=self.model.sequence_parallel_inference,
             )
             last_of_resumed = resume is not None and step == max_steps
-            if is_endpoint or step in decode or last_of_resumed:
-                pose, depth = self.model.decode_refinement(
-                    state.images, outputs, patch_token_start
-                )
+            endpoint = self.model.decode_step(
+                state.images,
+                outputs,
+                patch_token_start,
+                state.stopping,
+                step,
+                decode=is_endpoint or step in decode or last_of_resumed,
+            )
+            if endpoint is not None:
+                pose, depth = endpoint
                 camera_to_world, intrinsics, points = decode_cameras_and_points(
                     pose, depth
                 )

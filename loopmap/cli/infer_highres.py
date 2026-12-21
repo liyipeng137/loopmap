@@ -72,6 +72,11 @@ def main() -> None:
         help="maximum passes with adaptive stopping",
     )
     parser.add_argument(
+        "--camera-early-stop",
+        action="store_true",
+        help="also stop one pass after camera predictions stabilize",
+    )
+    parser.add_argument(
         "--max-points",
         type=positive_int,
         default=100_000,
@@ -136,11 +141,14 @@ def main() -> None:
     )
     args = parser.parse_args()
 
+    if args.camera_early_stop and args.steps is not None:
+        parser.error("--camera-early-stop cannot be combined with --steps")
     refine = args.epo_refine or args.from_loopmap is not None
     if args.from_loopmap and (
         args.checkpoint
         or args.steps
         or args.max_steps
+        or args.camera_early_stop
         or args.long_side
         or args.memory_efficient
     ):
@@ -296,8 +304,13 @@ def _infer(args: argparse.Namespace, scene: Path, initial: Path) -> None:
             host_offload_above_patches=0 if args.offload else None,
         )
     if args.steps is None:
+        stopping = (
+            {"camera_early_stop": True} if args.camera_early_stop else None
+        )
         reconstruction = mapper.loop(
-            sequence.images, max_steps=args.max_steps
+            sequence.images,
+            max_steps=args.max_steps,
+            adaptive_stopping=stopping,
         ).primary
     else:
         reconstruction = mapper.loop(

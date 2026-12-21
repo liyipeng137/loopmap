@@ -85,6 +85,15 @@ The high-resolution CLI decodes each HEIC once. Up to eight workers resize the o
 
 `--checkpoint` loads local weights without contacting Hugging Face. Omit it to use `facebook/loopmap` from the Hub. `--offload` is optional for CUDA inference, and the default stopping rule is adaptive. In a checkout, the same command is available as `python -m loopmap.cli.infer_highres`. For PERF-GS, select the output directory as `--scene` and pass `--downsample 1` to train at the exported resolution.
 
+To try [camera stability early stopping](../docs/api.md#camera-stability-early-stopping) with a 12-pass limit, run
+
+```bash
+loopmap-infer-highres --images frames/ --checkpoint loopmap.safetensors \
+    --output scene-early/ --offload --max-steps 12 --camera-early-stop
+```
+
+Both `loopmap-infer` and `loopmap-infer-highres` support `--camera-early-stop`. It is off by default and affects only LoopMap inference. It works with `--epo-refine` and `--tsdf-init` on the high-resolution CLI. Omit it for fixed `--steps` or when reusing predictions with `--from-loopmap`.
+
 For Kiri-GS, install the TSDF extra with `python -m pip install ".[tsdf]"` and add `--tsdf-init --tsdf-max-points 200000`. This fuses the in-memory inference depth and RGB with Open3D 0.19.0, keeps the three largest mesh components by triangle count, and writes pure TSDF seeds to `sparse/0/points3D.ply`. The PLY and exported cameras share a world frame. If a downstream stage applies Manhattan alignment or another scene transform, apply the same transform to the PLY before training.
 
 #### Optional EPO-LM refinement

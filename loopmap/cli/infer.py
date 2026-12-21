@@ -9,7 +9,8 @@
     loopmap-infer --checkpoint loopmap.safetensors \
         --images frames/ --output scene.npz [--steps 8] [--ply scene.ply]
 
-Without ``--steps`` the refinement stops adaptively (latent-token RMSE rule).
+Without ``--steps`` the refinement stops adaptively. Add ``--camera-early-stop``
+to also check camera stability.
 """
 
 import argparse
@@ -82,8 +83,14 @@ def main() -> None:
     parser.add_argument(
         "--output", required=True, type=Path, help="output .npz"
     )
-    parser.add_argument(
+    passes = parser.add_mutually_exclusive_group()
+    passes.add_argument(
         "--steps", type=positive_int, help="fixed passes (default: adaptive)"
+    )
+    passes.add_argument(
+        "--camera-early-stop",
+        action="store_true",
+        help="also stop one pass after camera predictions stabilize",
     )
     parser.add_argument(
         "--video-every",
@@ -175,7 +182,11 @@ def main() -> None:
                 )
         except (OSError, RuntimeError, ValueError) as error:
             parser.error(str(error))
-        if args.steps is None:
+        if args.camera_early_stop:
+            result = model.loop(
+                images, adaptive_stopping={"camera_early_stop": True}
+            ).primary
+        elif args.steps is None:
             result = model.loop(images).primary
         else:
             result = model.loop(
