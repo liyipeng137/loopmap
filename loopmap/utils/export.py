@@ -13,9 +13,15 @@ from pathlib import Path
 import numpy as np
 
 
-def write_ply(path: str | Path, points: np.ndarray, colors: np.ndarray) -> None:
+def write_ply(
+    path: str | Path,
+    points: np.ndarray,
+    colors: np.ndarray,
+    *,
+    zero_normals: bool = False,
+) -> None:
     """Write ``(N, 3)`` float points with ``(N, 3)`` uint8 RGB colors as a
-    binary PLY point cloud."""
+    binary PLY. TSDF exports include zero normals for 3DGS readers."""
     if points.ndim != 2 or points.shape[1:] != (3,):
         raise ValueError("points must be (N, 3)")
     if colors.shape != points.shape or colors.dtype != np.uint8:
@@ -24,29 +30,25 @@ def write_ply(path: str | Path, points: np.ndarray, colors: np.ndarray) -> None:
         points = points.astype(np.float32, copy=False)
     if not np.isfinite(points).all():
         raise ValueError("points must be finite float32 coordinates")
-    header = (
-        "ply\nformat binary_little_endian 1.0\nelement vertex "
-        f"{len(points)}\nproperty float x\nproperty float y\nproperty float "
-        "z\nproperty uchar red\nproperty uchar green\nproperty uchar "
-        "blue\nend_header\n"
-    )
-    vertex = np.empty(
-        len(points),
-        dtype=[
-            ("x", "<f4"),
-            ("y", "<f4"),
-            ("z", "<f4"),
-            ("r", "u1"),
-            ("g", "u1"),
-            ("b", "u1"),
-        ],
-    )
-    vertex["x"], vertex["y"], vertex["z"] = np.asarray(
-        points, dtype=np.float32
-    ).T
-    vertex["r"], vertex["g"], vertex["b"] = np.asarray(colors, dtype=np.uint8).T
+    floats = ["x", "y", "z"]
+    if zero_normals:
+        floats.extend(("nx", "ny", "nz"))
+    rgb = ("red", "green", "blue")
+    header = [
+        "ply",
+        "format binary_little_endian 1.0",
+        f"element vertex {len(points)}",
+        *(f"property float {name}" for name in floats),
+        *(f"property uchar {name}" for name in rgb),
+        "end_header",
+    ]
+    fields = [(name, "<f4") for name in floats]
+    fields.extend((name, "u1") for name in rgb)
+    vertex = np.zeros(len(points), dtype=fields)
+    vertex["x"], vertex["y"], vertex["z"] = points.T
+    vertex["red"], vertex["green"], vertex["blue"] = colors.T
     with open(path, "wb") as handle:
-        handle.write(header.encode())
+        handle.write(("\n".join(header) + "\n").encode())
         handle.write(vertex.tobytes())
 
 

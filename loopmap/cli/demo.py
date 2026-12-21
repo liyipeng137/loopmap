@@ -210,7 +210,12 @@ def main() -> None:
             message = f"{name} (pass {step}): {output / files[-1]}"
             if not args.no_ply:
                 points, colors = export_cloud(arrays, image_array, tsdf_points)
-                write_ply(output / f"{name}.ply", points, colors)
+                write_ply(
+                    output / f"{name}.ply",
+                    points,
+                    colors,
+                    zero_normals=tsdf_points is not None,
+                )
                 files.append(f"{name}.ply")
                 message += f", {len(points)} points -> {output / files[-1]}"
             print(message)

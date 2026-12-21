@@ -12,7 +12,7 @@
 - High-resolution export decodes HEIC once, preserves TSDF geometry and
   matches original images by frame name when reusing a saved NPZ.
 - TSDF initialization keeps the NPZ dense and gives PLY and COLMAP the same
-  fused world points, with no synthetic observations.
+  fused world points, with zero PLY normals and no synthetic observations.
 - PLY filtering skips nonfinite samples and handles an empty result.
 - Sky segmentation handles constant/invalid responses and local model paths.
 - Mixed-aspect CLI policy, broken symlinks, bad devices, and directory outputs
@@ -212,6 +212,7 @@ def test_inference_and_export(tmp_path, tiny_model, monkeypatch, capsys):
         assert result["points"].shape == (1, 512, 512, 3)
     header, vertices = ply.read_bytes().split(b"end_header\n", 1)
     assert b"binary_little_endian" in header and len(vertices) % 15 == 0
+    assert b"property float nx" not in header
     archive = tmp_path / "scene.zip"
     _run(export_colmap, monkeypatch, npz, archive, "--max-points", "1")
     with ZipFile(archive) as scene:
@@ -385,11 +386,21 @@ def test_tsdf_inference_and_colmap(tmp_path, monkeypatch):
     np.testing.assert_allclose(xyz[:, 2], 1.0, atol=0.02)
     ply = (sparse / "points3D.ply").read_bytes()
     assert ply == npz.with_suffix(".ply").read_bytes()
-    vertices = list(
-        struct.iter_unpack("<3f3B", ply.split(b"end_header\n", 1)[1])
-    )
-    assert vertices == [r[1:7] for r in records]
-    assert vertices[0][3:] == (255, 0, 0)
+    header, data = ply.split(b"end_header\n", 1)
+    assert header.splitlines()[3:] == [
+        b"property float x",
+        b"property float y",
+        b"property float z",
+        b"property float nx",
+        b"property float ny",
+        b"property float nz",
+        b"property uchar red",
+        b"property uchar green",
+        b"property uchar blue",
+    ]
+    vertices = list(struct.iter_unpack("<6f3B", data))
+    assert vertices == [r[1:4] + (0.0, 0.0, 0.0) + r[4:7] for r in records]
+    assert vertices[0][6:] == (255, 0, 0)
 
     high = tmp_path / "high"
     _run(

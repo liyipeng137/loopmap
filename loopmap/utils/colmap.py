@@ -385,7 +385,7 @@ def write_colmap_zip(
                 records["error"] = -1
                 point_records.write(records.tobytes())
                 ply = tmp / "points3D.ply"
-                write_ply(ply, xyz, colors)
+                write_ply(ply, xyz, colors, zero_normals=True)
                 out.write(ply, "sparse/0/points3D.ply")
             point_records.seek(0)
             point_records.write(struct.pack("<Q", count))

@@ -54,6 +54,8 @@ Load the NPZ with `numpy.load(path, allow_pickle=False)`. Every array shares the
 
 PLY exports use binary little-endian XYZ + RGB and keep all finite points by default. For fused surface samples install `python -m pip install -e ".[tsdf]"` and pass `--tsdf-init`. Set `--tsdf-max-points` to change the sample count (default 200,000). With `loopmap-infer`, the PLY path defaults to the NPZ path with a `.ply` suffix. With `loopmap-demo`, each exported pass gets its own PLY. The NPZ always retains its original dense point grid.
 
+TSDF PLY files include zero-valued `nx`, `ny`, and `nz` fields between XYZ and RGB for Gaussian splatting readers that require normals. These values are placeholders. The default pixel-sampled PLY layout remains XYZ + RGB.
+
 ## COLMAP binary export
 
 In the Gradio demo, select a pass in **Pass**, choose **COLMAP (.zip)** under **Export format**, and click **Export** (the same control exports NumPy, GLB, SLAM `trajectory.npz`, and per-pass TUM trajectories). The export honors the active sky, edge, and background filters and includes all reconstructed views (keyframes in SLAM mode).

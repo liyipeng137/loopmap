@@ -244,7 +244,12 @@ def main() -> None:
             args.ply.parent.mkdir(parents=True, exist_ok=True)
             with tempfile.TemporaryDirectory(dir=args.ply.parent) as temporary:
                 staging = Path(temporary) / "scene.ply"
-                write_ply(staging, points, colors)
+                write_ply(
+                    staging,
+                    points,
+                    colors,
+                    zero_normals=tsdf_points is not None,
+                )
                 staging.replace(args.ply)
     except (OSError, RuntimeError, ValueError) as error:
         parser.error(str(error))
