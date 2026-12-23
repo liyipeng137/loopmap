@@ -8,6 +8,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
+
 import numpy as np
 
 try:
@@ -47,6 +49,20 @@ def tsdf_point_cloud(
         or not np.isfinite(camera_to_world).all()
     ):
         raise ValueError("camera_to_world must be finite (V, 4, 4) matrices")
+    world_to_camera = np.linalg.inv(camera_to_world.astype(np.float64))
+    return tsdf_from_frames(
+        zip(images, depth, intrinsics, world_to_camera, strict=True),
+        max_points=max_points,
+    )
+
+
+def tsdf_from_frames(
+    frames: Iterable[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]],
+    *,
+    max_points: int,
+    keep_components: int = 5,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Stream CHW RGB, Z, integer-center K and world-to-camera into TSDF."""
     if max_points < 1:
         raise ValueError("TSDF needs a positive point count")
 
@@ -55,10 +71,8 @@ def tsdf_point_cloud(
         sdf_trunc=0.06,
         color_type=o3d.pipelines.integration.TSDFVolumeColorType.RGB8,
     )
-    world_to_camera = np.linalg.inv(camera_to_world.astype(np.float64))
-    for image, z, k, extrinsic in zip(
-        images, depth, intrinsics, world_to_camera, strict=True
-    ):
+    for image, z, k, extrinsic in frames:
+        height, width = z.shape
         valid = np.isfinite(z) & (z > 0.05) & (z < 50.0)
         if not valid.any():
             continue
@@ -83,7 +97,7 @@ def tsdf_point_cloud(
     if not mesh.has_triangles() or not mesh.has_vertex_colors():
         raise RuntimeError("TSDF fusion produced no colored surface")
     labels, counts, _ = mesh.cluster_connected_triangles()
-    keep = np.argsort(-np.asarray(counts), kind="stable")[:5]
+    keep = np.argsort(-np.asarray(counts), kind="stable")[:keep_components]
     mesh.remove_triangles_by_mask(~np.isin(np.asarray(labels), keep))
     mesh.remove_unreferenced_vertices()
 

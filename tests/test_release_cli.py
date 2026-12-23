@@ -11,6 +11,11 @@
 - Tiny CPU inference writes usable NPZ/PLY and converts to a COLMAP bundle.
 - High-resolution export decodes HEIC once, preserves TSDF geometry and
   matches original images by frame name when reusing a saved NPZ.
+- Direct and cached EPO refinement use the same original images, poses
+  and depth, without a second inference pass or synthetic confidence.
+- EPO seeds default to TSDF plus edges, with explicit single-source modes.
+- Edge filtering preserves supported thin structures and suppresses points
+  near existing samples or with insufficient baseline.
 - TSDF initialization keeps the NPZ dense and gives PLY and COLMAP the same
   fused world points, with zero PLY normals and no synthetic observations.
 - PLY filtering skips nonfinite samples and handles an empty result.
@@ -311,6 +316,171 @@ def test_export_colmap_matches_source_frames(tmp_path, monkeypatch):
                 archive.read(f"images/frame_{i:06d}.jpg")
                 == (images / name).read_bytes()
             )
+
+
+def test_highres_epo_and_reuse(tmp_path, monkeypatch, tiny_model):
+    import torch
+
+    monkeypatch.setattr("loopmap.utils.tsdf", Namespace(), raising=False)
+    images = tmp_path / "images"
+    images.mkdir()
+    for i in range(3):
+        Image.new("RGB", (32, 32), (i * 50, 0, 0)).save(images / f"{i}.png")
+    load = Mock(return_value=LoopMapper(tiny_model, "cpu"))
+    monkeypatch.setattr(LoopMapper, "from_pretrained", load)
+
+    def export(initial, scene, *, images, **options):
+        assert (initial / "cameras.bin").is_file()
+        data = torch.load(initial / "depths.pth", weights_only=True)
+        assert set(data) == {f"frame_{i:06d}" for i in range(1, 4)}
+        for path in images.iterdir():
+            assert set(data[path.stem]) == {"depth"}
+            assert data[path.stem]["depth"].shape == (16, 16)
+            with Image.open(path) as rgb:
+                assert rgb.size == (32, 32)
+        # The next call must see the original RGB, not this training image.
+        (scene / "images").mkdir(parents=True)
+        Image.new("RGB", (30, 30)).save(scene / "images/frame_000001.jpg")
+
+    refine = Mock(side_effect=export)
+    monkeypatch.setitem(
+        sys.modules, "loopmap.utils.epo_refine", Namespace(refine_scene=refine)
+    )
+    first = tmp_path / "first"
+    _run(
+        infer_highres,
+        monkeypatch,
+        "--images",
+        images,
+        "--output",
+        first,
+        "--long-side",
+        16,
+        "--steps",
+        1,
+        "--device",
+        "cpu",
+        "--epo-refine",
+        "--keep-initial",
+    )
+    assert refine.call_args.kwargs["fov_mode"] == "shared"
+    assert refine.call_args.kwargs["camera_model"] == "RADIAL"
+    assert refine.call_args.kwargs["init"] == "merge"
+    assert refine.call_args.kwargs["edge_filter"] == "depth"
+    assert refine.call_args.kwargs["tsdf_max_points"] == 200_000
+    assert not refine.call_args.kwargs["offload"]
+    _run(
+        infer_highres,
+        monkeypatch,
+        "--from-loopmap",
+        first,
+        "--output",
+        tmp_path / "second",
+        "--epo-fov-mode",
+        "per_frame",
+        "--offload",
+        "--device",
+        "cuda",
+    )
+    load.assert_called_once()
+    assert refine.call_count == 2
+    assert refine.call_args.args[0] == first / "initial"
+    assert refine.call_args.kwargs["images"] == first / "initial/images"
+    assert refine.call_args.kwargs["fov_mode"] == "per_frame"
+    assert refine.call_args.kwargs["offload"]
+
+
+@pytest.mark.parametrize(
+    ("flags", "init", "count"),
+    [
+        (["--epo-init", "epo"], "epo", None),
+        (["--epo-init", "tsdf"], "tsdf", 200_000),
+        (["--tsdf-init"], "tsdf", 200_000),
+        (["--epo-init", "merge", "--tsdf-max-points", "42"], "merge", 42),
+    ],
+)
+def test_epo_initialization_modes(tmp_path, monkeypatch, flags, init, count):
+    monkeypatch.setattr("loopmap.utils.tsdf", Namespace(), raising=False)
+    (tmp_path / "depths.pth").touch()
+
+    def export(initial, scene, **options):
+        assert options["init"] == init
+        assert options["tsdf_max_points"] == count
+        scene.mkdir()
+
+    monkeypatch.setitem(
+        sys.modules, "loopmap.utils.epo_refine", Namespace(refine_scene=export)
+    )
+    _run(
+        infer_highres,
+        monkeypatch,
+        "--from-loopmap",
+        tmp_path,
+        "--output",
+        tmp_path / "output",
+        *flags,
+    )
+
+
+def test_epo_edge_filter():
+    from loopmap.utils.epo_edges import EDGE_FILTERS, select_edges
+
+    xyz = np.array(
+        [[0.001, 0, 0], [1, 0, 0], [1.001, 0, 0], [2, 0, 0], [3, 0, 0]]
+    )
+    counts = {
+        "visible": np.full(5, 5),
+        "depth": np.array([5, 5, 4, 5, 2]),
+        "edge": np.array([4, 4, 3, 4, 2]),
+        "tight": np.array([4, 4, 2, 4, 2]),
+        "directions": np.array([3, 3, 2, 1, 2]),
+        "rgb_dirs": np.full(5, 3),
+        "rgb": np.full(5, 5),
+        "rgb_z": np.array([5, 5, 4, 5, 2]),
+    }
+    tsdf = np.zeros((1, 3))
+    # Reject a TSDF duplicate, the lower-scored point in the same cell and
+    # the one-direction track. Keep the distant RGB-supported thin point.
+    assert select_edges(xyz, tsdf, counts, EDGE_FILTERS["loose"]).tolist() == [
+        1,
+        4,
+    ]
+    assert not select_edges(xyz, tsdf, counts, EDGE_FILTERS["strict"]).size
+
+
+def test_epo_depth_filter_preserves_low_support_edges():
+    """Keep two depth agreements without requiring a repeated edge label."""
+    import torch
+
+    from loopmap.utils.epo_edges import filter_edges
+
+    pose = Namespace(matrix=lambda: np.eye(4)[:3])
+    camera = Namespace(
+        width=7,
+        height=7,
+        calibration_matrix=lambda: np.array(
+            [[1.0, 0.0, 3.5], [0.0, 1.0, 3.5], [0.0, 0.0, 1.0]]
+        ),
+    )
+    model = Namespace(images={})
+    depths = {}
+    for i in range(5):
+        model.images[i] = Namespace(
+            name=f"lens/{i}.jpg",
+            camera=camera,
+            cam_from_world=lambda: pose,
+        )
+        # Four of five agree on the first point. The second has only one hit.
+        z = torch.full((7, 7), 3.0)
+        if i < 4:
+            z[3, 3] = 2.0
+        if i == 0:
+            z[3, 1] = 2.0
+        depths[f"lens/{i}"] = {"depth": z}
+    points = np.array([[0.0, 0.0, 2.0], [-4.0, 0.0, 2.0]], dtype=np.float32)
+    args = points, None, model, None, depths
+    assert filter_edges(*args, "depth").tolist() == [0]
+    assert filter_edges(*args, "none").tolist() == [0, 1]
 
 
 def test_tsdf_inference_and_colmap(tmp_path, monkeypatch):
