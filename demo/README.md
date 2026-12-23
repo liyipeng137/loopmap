@@ -115,6 +115,11 @@ loopmap-infer-highres --from-loopmap scene/ --epo-fov-mode per_frame \
 ```
 
 One LoopMap prediction feeds one EPO-LM solve, with no second network pass.
+The CLI prints wall-clock seconds for each completed stage. `[LoopMap] Total`
+includes image loading, model loading, inference and initial export. `[EPO] Total`
+includes refinement, rectification, export and point cloud initialization.
+Reusing a scene with `--from-loopmap` prints only the EPO total.
+
 Use photos with a common oriented size and one lens. The default
 `--epo-fov-mode shared` fits one focal length, principal point and two radial
 distortion coefficients. `per_frame` fits a separate focal length for each

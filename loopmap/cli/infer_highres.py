@@ -10,6 +10,7 @@ import argparse
 import shutil
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from time import perf_counter
 from zipfile import ZipFile
 
 import torch
@@ -24,9 +25,18 @@ from loopmap.cli._arguments import (
 )
 from loopmap.cli.infer import add_inference_arguments, run_inference
 from loopmap.inference import load_image_sequence
+from loopmap.models._device import device_synchronize
 from loopmap.utils.colmap import write_colmap_zip
 from loopmap.utils.epo_edges import DEFAULT_EDGE_FILTER, EDGE_PRESETS
 from loopmap.utils.image import HEIF_SUFFIXES
+
+
+def _log_total(stage: str, started: float, device: str) -> None:
+    """Include outstanding accelerator work in the stage that launched it."""
+    if device != "mlx":
+        device_synchronize(torch.device(device))
+    elapsed = perf_counter() - started
+    print(f"[{stage}] Total: {elapsed:.2f}s", flush=True)
 
 
 def _infer(args, root: Path, tsdf_points: int | None) -> None:
@@ -202,7 +212,7 @@ def main() -> None:
 
     output = args.output.expanduser()
     try:
-        validate_device(args.device)
+        device = validate_device(args.device)
         validate_num_gpus(args.num_gpus, args.device)
         if output.is_symlink():
             raise ValueError(f"output must be a real directory: {output}")
@@ -228,9 +238,12 @@ def main() -> None:
                     images = initial.parent / "images"
             else:
                 root = staging / "raw" if args.epo_refine else scene
+                started = perf_counter()
                 _infer(args, root, tsdf_points)
+                _log_total("LoopMap", started, device)
                 initial, images = root / "initial", root / "images"
             if args.epo_refine:
+                started = perf_counter()
                 refine_scene(
                     initial,
                     scene,
@@ -246,6 +259,7 @@ def main() -> None:
                     edge_filter=args.epo_edge_filter or DEFAULT_EDGE_FILTER,
                     tsdf_max_points=tsdf_points,
                 )
+                _log_total("EPO", started, device)
                 if args.keep_initial:
                     saved = scene / "initial"
                     if args.from_loopmap:

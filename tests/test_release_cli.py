@@ -13,6 +13,7 @@
   matches original images by frame name when reusing a saved NPZ.
 - Direct and cached EPO refinement use the same original images, poses
   and depth, without a second inference pass or synthetic confidence.
+- High-resolution runs report totals only for stages that ran.
 - EPO seeds default to TSDF plus edges, with explicit single-source modes.
 - Edge filtering preserves supported thin structures and suppresses points
   near existing samples or with insufficient baseline.
@@ -244,7 +245,7 @@ def test_inference_and_export(tmp_path, tiny_model, monkeypatch, capsys):
     assert summary["files"] == ["K_stop.npz"]
 
 
-def test_highres_heic_single_decode(tmp_path, monkeypatch, tiny_model):
+def test_highres_heic_single_decode(tmp_path, monkeypatch, tiny_model, capsys):
     heif = pytest.importorskip("pillow_heif", minversion="1.8")
     heif.register_heif_opener()
     images = tmp_path / "frames"
@@ -283,6 +284,9 @@ def test_highres_heic_single_decode(tmp_path, monkeypatch, tiny_model):
         "--device",
         "cpu",
     )
+    log = capsys.readouterr().out
+    assert log.count("[LoopMap] Total:") == 1
+    assert "[EPO] Total:" not in log
     assert sorted(opened) == ["a.heic", "b.heic", "c.heic"]
     inputs = loop.call_args.args[0]
     assert inputs.shape == (3, 3, 32, 16)
@@ -318,9 +322,11 @@ def test_export_colmap_matches_source_frames(tmp_path, monkeypatch):
             )
 
 
-def test_highres_epo_and_reuse(tmp_path, monkeypatch, tiny_model):
+def test_highres_epo_and_reuse(tmp_path, monkeypatch, tiny_model, capsys):
     import torch
 
+    clock = Mock(side_effect=[0.0, 1.25, 2.0, 5.5, 6.0, 7.75])
+    monkeypatch.setattr(infer_highres, "perf_counter", clock)
     monkeypatch.setattr("loopmap.utils.tsdf", Namespace(), raising=False)
     images = tmp_path / "images"
     images.mkdir()
@@ -363,6 +369,11 @@ def test_highres_epo_and_reuse(tmp_path, monkeypatch, tiny_model):
         "--epo-refine",
         "--keep-initial",
     )
+    lines = capsys.readouterr().out.splitlines()
+    assert [line for line in lines if "Total:" in line] == [
+        "[LoopMap] Total: 1.25s",
+        "[EPO] Total: 3.50s",
+    ]
     assert refine.call_args.kwargs["fov_mode"] == "shared"
     assert refine.call_args.kwargs["camera_model"] == "RADIAL"
     assert refine.call_args.kwargs["init"] == "merge"
@@ -382,6 +393,10 @@ def test_highres_epo_and_reuse(tmp_path, monkeypatch, tiny_model):
         "--device",
         "cuda",
     )
+    lines = capsys.readouterr().out.splitlines()
+    assert [line for line in lines if "Total:" in line] == [
+        "[EPO] Total: 1.75s"
+    ]
     load.assert_called_once()
     assert refine.call_count == 2
     assert refine.call_args.args[0] == first / "initial"
