@@ -64,7 +64,6 @@ from loopmap.models.loopmap import (
 from loopmap.models.memory_efficient_inference import (
     MemoryEfficientInference,
     MemoryOptions,
-    RetainedOutputs,
     resolve_memory_efficient,
 )
 from loopmap.models.sequence_parallel_inference import (
@@ -75,6 +74,12 @@ from loopmap.models.weight_quantization import (
     has_w8a16_weights,
 )
 from loopmap.utils.camera import pixel_rays
+from loopmap.utils.image import (
+    map_images,
+    oriented_rgb,
+    register_heif_if_needed,
+    save_jpeg,
+)
 
 StoppingOptions = AdaptiveStoppingConfig | Mapping[str, Any] | Literal[False]
 ResizePolicy = Literal["strict", "stretch"]
@@ -133,52 +138,59 @@ def load_image_sequence(
     long_side: int = 512,
     patch_size: int = 16,
     resize_policy: ResizePolicy = "strict",
+    source_jpegs: Sequence[Path | None] | None = None,
 ) -> ImageSequence:
     """Load EXIF-oriented RGB images and preserve their resize transforms.
 
     All frames use the first frame's inference grid. By default oriented
     source aspect ratios must match to within 1%; use ``"stretch"`` to
     explicitly allow different ratios. Frame order follows ``paths``.
+    Optional ``source_jpegs`` destinations save the same oriented pixels at
+    source resolution before resizing. None entries skip JPEG encoding.
     """
-    from PIL import Image, ImageOps
+    from PIL import Image
 
     if not paths:
         raise ValueError("no images given")
     if resize_policy not in ("strict", "stretch"):
         raise ValueError("resize_policy must be 'strict' or 'stretch'.")
-    transforms = []
-    frames = []
-    size_hw = None
-    for path in map(Path, paths):
-        with Image.open(path) as source:
-            exif_orientation = source.getexif().get(274, 1)
-            image = ImageOps.exif_transpose(source).convert("RGB")
-            if size_hw is None:
-                ratio = image.width / image.height
-                size_hw = inference_size_hw(
-                    image.height,
-                    image.width,
-                    long_side=long_side,
-                    patch_size=patch_size,
-                )
-            elif resize_policy == "strict" and not math.isclose(
-                ratio, image.width / image.height, rel_tol=0.01
-            ):
-                raise ValueError(
-                    f"{path} differs in aspect ratio from the first image; "
-                    "prepare a common crop or set resize_policy='stretch'."
-                )
-            transforms.append(
-                ImageTransform(
-                    path, (image.height, image.width), size_hw, exif_orientation
-                )
+    if source_jpegs is not None and len(source_jpegs) != len(paths):
+        raise ValueError("source_jpegs must have one entry per image")
+
+    register_heif_if_needed(paths)
+    with Image.open(paths[0]) as source:
+        first, first_orientation = oriented_rgb(source)
+    ratio = first.width / first.height
+    size_hw = inference_size_hw(
+        first.height, first.width, long_side=long_side, patch_size=patch_size
+    )
+    frames = np.empty((len(paths), 3, *size_hw), dtype=np.float32)
+
+    def load_frame(index: int) -> ImageTransform:
+        path = Path(paths[index])
+        if index == 0:
+            image, orientation = first, first_orientation
+        else:
+            with Image.open(path) as source:
+                image, orientation = oriented_rgb(source)
+        if resize_policy == "strict" and not math.isclose(
+            ratio, image.width / image.height, rel_tol=0.01
+        ):
+            raise ValueError(
+                f"{path} differs in aspect ratio from the first image; "
+                "prepare a common crop or set resize_policy='stretch'."
             )
-            image = image.resize(
-                (size_hw[1], size_hw[0]), Image.Resampling.BICUBIC
-            )
-            frames.append(np.asarray(image, dtype=np.float32) / 255.0)
-    images = torch.from_numpy(np.stack(frames)).permute(0, 3, 1, 2).contiguous()
-    return ImageSequence(images, tuple(transforms))
+        if source_jpegs is not None and source_jpegs[index] is not None:
+            save_jpeg(image, source_jpegs[index])
+        resized = image.resize(size_hw[::-1], Image.Resampling.BICUBIC)
+        rgb = np.asarray(resized, dtype=np.float32) / 255.0
+        frames[index] = rgb.transpose(2, 0, 1)
+        return ImageTransform(
+            path, (image.height, image.width), size_hw, orientation
+        )
+
+    transforms = map_images(load_frame, range(len(paths)))
+    return ImageSequence(torch.from_numpy(frames), tuple(transforms))
 
 
 def load_images(
@@ -207,6 +219,26 @@ class Reconstruction:
     depth: Tensor  # (V, H, W) z-depth
     points: Tensor  # (V, H, W, 3) world points
     refinement_steps: int  # the endpoint's refinement pass
+
+    def tsdf_point_cloud(
+        self, images: Tensor | np.ndarray, *, max_points: int = 200_000
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Fuse the original inference RGB batch into world XYZ and uint8 RGB.
+
+        Uses the predicted Z-depth and each view's intrinsics. Only the RGB-D
+        and camera arrays are needed on the CPU.
+        """
+        from loopmap.utils.tsdf import tsdf_point_cloud
+
+        return tsdf_point_cloud(
+            images=images.detach().cpu().numpy()
+            if isinstance(images, Tensor)
+            else images,
+            depth=self.depth.detach().cpu().numpy(),
+            intrinsics=self.intrinsics.detach().cpu().numpy(),
+            camera_to_world=self.camera_to_world.detach().cpu().numpy(),
+            max_points=max_points,
+        )
 
     def to_numpy(self) -> dict[str, Any]:
         return {
@@ -606,10 +638,11 @@ class LoopMapper:
         requested pass is decoded and the stopping rule has decided (or
         ``max_steps``). Without ``decode_steps`` the loop exits at ``K_stop``.
 
-        ``adaptive_stopping`` configures the latent-token RMSE stopping rule
-        (:class:`AdaptiveStoppingConfig`, a mapping, or ``False`` for a fixed
-        budget of ``max_steps`` passes). Pass ``return_state=True`` to retain a
-        :class:`LoopState` for :meth:`continue_loop` (or ``resume=...``),
+        Set ``camera_early_stop=True`` in :class:`AdaptiveStoppingConfig` or
+        its mapping to check camera stability alongside latent-token RMSE.
+        Pass ``adaptive_stopping=False`` for a fixed budget of ``max_steps``
+        passes. Pass ``return_state=True`` to retain a :class:`LoopState`
+        for :meth:`continue_loop` (or ``resume=...``),
         ``sequence_parallel=True`` inside a ``torchrun`` process group to shard
         views across ranks, or ``accelerate`` / ``memory_efficient`` to
         override this mapper's schedule for a single call.
@@ -868,18 +901,13 @@ class LoopMapper:
         try:
             for step in range(first_step, max_steps + 1):
                 last_of_resumed = resume is not None and step == max_steps
-                can_be_endpoint = state.stopping.can_be_endpoint(
-                    step, max_steps
-                )
-                retained: RetainedOutputs = (
-                    "dense"
-                    if (
+                retained = state.stopping.retained_outputs(
+                    step,
+                    decode=(
                         not drop_undecoded
-                        or can_be_endpoint
                         or step in decode_set
                         or last_of_resumed
-                    )
-                    else "none"
+                    ),
                 )
                 outputs, patch_token_start, state.latent_state = (
                     self.model.refine_latent_once(
@@ -900,10 +928,16 @@ class LoopMapper:
                     )
                     is not None,
                 )
-                if is_endpoint or step in decode_set or last_of_resumed:
-                    pose, depth = self.model.decode_refinement(
-                        state.images, outputs, patch_token_start
-                    )
+                endpoint = self.model.decode_step(
+                    state.images,
+                    outputs,
+                    patch_token_start,
+                    state.stopping,
+                    step,
+                    decode=is_endpoint or step in decode_set or last_of_resumed,
+                )
+                if endpoint is not None:
+                    pose, depth = endpoint
                     camera_to_world, intrinsics, points = (
                         decode_cameras_and_points(pose, depth)
                     )

@@ -19,6 +19,9 @@ Summary of tests in this file:
   its first pass below the cutoff (with patience), gives max_steps to the
   samples that never stopped, keeps each sample's endpoint, and computes no
   signal once every sample has stopped.
+- Camera stopping needs three consecutive stable changes and a bounded
+  latent residual.
+  Each sample gets its own final pass, ignoring arbitrary scene scale.
 
 The loop that applies the rule is `LoopMap.forward`, tested in test_loopmap.py.
 """
@@ -50,6 +53,8 @@ def test_config_accepts_only_the_latent_token_rmse_rule() -> None:
         == default
     )
     assert AdaptiveStoppingConfig.from_mapping(default.as_dict()) == default
+    enabled = AdaptiveStoppingConfig(camera_early_stop=True)
+    assert AdaptiveStoppingConfig.from_mapping(enabled.as_dict()) == enabled
     for bad, message in (
         ({"criterion": "unsupported_rule"}, "latent_token_rmse"),
         ({"unknown_option": 1}, "Unknown adaptive stopping options"),
@@ -57,6 +62,7 @@ def test_config_accepts_only_the_latent_token_rmse_rule() -> None:
         ({"cutoff": -1.0}, "non-negative"),
         ({"max_steps": 0}, "at least 1"),
         ({"patience": 0}, "at least 1"),
+        ({"camera_early_stop": "false"}, "boolean"),
     ):
         with pytest.raises(ValueError, match=message):
             AdaptiveStoppingConfig.from_mapping(bad)
@@ -135,3 +141,29 @@ def test_adaptive_stopping_decides_and_selects_endpoints() -> None:
     assert fired == [False, False, True, False] and patient.all_stopped
     # Nothing computed after every sample stopped
     assert patient.stop_steps.tolist() == [3] and len(patient.signals) == 2
+
+
+def test_camera_stopping_is_per_sample():
+    config = AdaptiveStoppingConfig(camera_early_stop=True, max_steps=11)
+    rule = AdaptiveStopping(config, 7, torch.device("cpu"))
+    latent = torch.zeros(7, 3, 4, 2)
+    pose = torch.zeros(7, 3, 9)
+    pose[..., 6] = 1
+    pose[..., 7:] = 1
+    for step in range(1, config.max_steps + 1):
+        increments = torch.full((7,), 0.2)  # latent signal 0.4
+        increments[4] = 0.5  # above the camera gate
+        if step >= 6:
+            increments[5] = 0.3  # too fast a rise at step 6 only
+        latent = latent + increments[:, None, None, None]
+        rule.update(latent, 2, step)
+        if rule.camera.needs_camera(step):
+            pose[:, :, 0] = torch.arange(3) * step + 10  # same normalized path
+            pose[1, 1, 3] = step * 0.01  # rotation changes
+            pose[2, 1, 1] = step**2 * 0.1  # path changes
+            pose[3, :, 7] = 1 + step * 0.02  # focal changes
+            if step >= 6:
+                pose[6, :, 7] = 1.02  # interrupt two stable changes
+            rule.camera.observe(pose, rule.signals)
+    assert rule.stop_steps.tolist() == [7, 11, 11, 11, 11, 8, 10]
+    assert torch.where(rule.stopped)[0].tolist() == [0, 5, 6]

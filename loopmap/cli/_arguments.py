@@ -8,6 +8,7 @@
 
 import argparse
 import math
+from collections.abc import Iterable
 from pathlib import Path
 
 from loopmap.models.accelerated import ACCELERATE_PRESETS
@@ -15,6 +16,38 @@ from loopmap.models.memory_efficient_inference import MEMORY_EFFICIENT_PRESETS
 
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff"}
 RESIZE_POLICIES = ("strict", "stretch")
+
+
+def add_reconstruction_arguments(parser: argparse.ArgumentParser) -> None:
+    """Optional camera stopping and surface initialization for inference."""
+    parser.add_argument(
+        "--camera-early-stop",
+        action="store_true",
+        help="also finish one pass after camera predictions stabilize",
+    )
+    parser.add_argument(
+        "--tsdf-init",
+        action="store_true",
+        help="write TSDF surface samples to PLY (requires the tsdf extra)",
+    )
+    parser.add_argument(
+        "--tsdf-max-points",
+        type=positive_int,
+        help="number of TSDF initialization points (default: 200000)",
+    )
+
+
+def resolve_tsdf_points(args: argparse.Namespace) -> int | None:
+    """Check the optional dependency before loading the model."""
+    if not args.tsdf_init:
+        if args.tsdf_max_points is not None:
+            raise ValueError("--tsdf-max-points requires --tsdf-init")
+        return None
+    if getattr(args, "no_ply", False):
+        raise ValueError("--tsdf-init cannot be combined with --no-ply")
+    from loopmap.utils import tsdf  # noqa: F401
+
+    return args.tsdf_max_points or 200_000
 
 
 def add_schedule_arguments(parser: argparse.ArgumentParser) -> None:
@@ -113,13 +146,16 @@ def nonnegative_finite(text: str) -> float:
     return value
 
 
-def image_paths(directory: Path) -> list[Path]:
+def image_paths(
+    directory: Path, *, extra_suffixes: Iterable[str] = ()
+) -> list[Path]:
     if not directory.is_dir():
         raise ValueError(f"not an image directory: {directory}")
+    suffixes = IMAGE_SUFFIXES.union(extra_suffixes)
     paths = sorted(
         p
         for p in directory.iterdir()
-        if p.suffix.lower() in IMAGE_SUFFIXES and p.is_file()
+        if p.suffix.lower() in suffixes and p.is_file()
     )
     if not paths:
         raise ValueError(f"no supported images in {directory}")

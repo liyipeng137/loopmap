@@ -20,6 +20,7 @@ ENTRY_POINTS = {
     "loopmap-demo": "loopmap.cli.demo:main",
     "loopmap-export-colmap": "loopmap.cli.export_colmap:main",
     "loopmap-infer": "loopmap.cli.infer:main",
+    "loopmap-infer-highres": "loopmap.cli.infer_highres:main",
 }
 ASSETS = {"loopmap/utils/demo.css", "loopmap/utils/viewer.html"}
 LICENSE_EXPRESSION = "LicenseRef-FAIR-Noncommercial-Research"

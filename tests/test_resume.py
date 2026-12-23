@@ -14,6 +14,8 @@ Summary of tests in this file:
   smaller bound and a different stopping rule.
 - test_return_state_matches_the_plain_loop: `loop(return_state=True)` (the
   resumable schedule) gives the plain `LoopMap.forward` loop's passes.
+- Camera stability, camera-only feature retention, and the pending final pass
+  survive a continuation with either dense or sampled attention.
 - test_resumed_keyframe_slam_equals_one_run: a keyframe SLAM run continued from
   its state gives the trajectory and intrinsics of one longer run.
 - test_gradio_continue_the_loop_in_both_modes: the Gradio demo's "Continue the
@@ -128,6 +130,62 @@ def test_return_state_matches_the_plain_loop() -> None:
                 plain.reconstructions[step].depth,
                 kept.reconstructions[step].depth,
             )
+
+
+@pytest.mark.parametrize("accelerate", ["off", "balanced", "sparse"])
+def test_camera_stop_survives_continuation(tiny_model, monkeypatch, accelerate):
+    from loopmap.models import adaptive_stopping
+
+    mapper = LoopMapper(
+        tiny_model,
+        device="cpu",
+        accelerate=accelerate,
+        memory_efficient="offload" if accelerate != "off" else "off",
+    )
+    poses = torch.zeros(1, 3, 9)
+    poses[..., 6:] = 1
+    poses[0, :, 0] = torch.arange(3)
+    monkeypatch.setattr(
+        adaptive_stopping,
+        "latent_stopping_signal",
+        lambda *a, **kw: torch.tensor([0.4]),
+    )
+    calls = []
+
+    def stable_camera(*args, **kwargs):
+        calls.append(args[0][-1].shape[2])
+        return poses
+
+    monkeypatch.setattr(tiny_model.camera_head, "forward", stable_camera)
+    images = _images()
+    # A long patience makes steps 3–6 camera-only on chunked schedules.
+    options = {"camera_early_stop": True, "patience": 8}
+    whole = mapper.loop(images, max_steps=9, adaptive_stopping=options)
+    assert whole.stop_step == whole.executed_steps == 7
+    assert len(calls) == 5  # camera only at 3–6 and full output at 7
+    if accelerate != "off":
+        assert calls[:4] == [tiny_model.patch_token_start] * 4
+        assert calls[4] > tiny_model.patch_token_start
+
+    for split in (4, 5, 6):
+        part = mapper.loop(
+            images,
+            max_steps=split,
+            adaptive_stopping=options,
+            return_state=True,
+        )
+        assert not part.stopped
+        rest = mapper.loop(resume=part.state, max_steps=9)
+        assert rest.stopped and rest.stop_step == 7
+        assert rest.signals == whole.signals
+        torch.testing.assert_close(rest.primary.depth, whole.primary.depth)
+
+    calls.clear()
+    fixed = mapper.loop(
+        images, max_steps=8, adaptive_stopping={**options, "cutoff": 0}
+    )
+    assert not fixed.stopped and fixed.executed_steps == 8
+    assert len(calls) == 1
 
 
 def test_resumed_keyframe_slam_equals_one_run() -> None:

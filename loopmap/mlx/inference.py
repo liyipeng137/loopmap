@@ -34,7 +34,10 @@ from loopmap.models.accelerated.config import (
     AcceleratedInference,
     AccelerateOptions,
 )
-from loopmap.models.adaptive_stopping import validated_decode_steps
+from loopmap.models.adaptive_stopping import (
+    CameraStability,
+    validated_decode_steps,
+)
 from loopmap.models.loopmap import (
     DEFAULT_CHECKPOINT_FILENAME,
     DEFAULT_HUB_REPO_ID,
@@ -402,13 +405,12 @@ class MLXLoopMapper:
     def _decode_step(
         self,
         cached: dict[int, mx.array],
+        pose_mx: mx.array,
         num_frames: int,
         height: int,
         width: int,
         step: int,
     ) -> Reconstruction:
-        final_layer = self.depth - 1
-        pose_mx = self.camera_head(cached[final_layer], self.patch_token_start)
         depth_mx = self.dense_head(
             cached,
             num_frames=num_frames,
@@ -478,6 +480,7 @@ class MLXLoopMapper:
         session = MLXAcceleratedSession()
 
         consecutive_hits = 0
+        camera = CameraStability(stop_cfg)
         stopped = False
         stop_step = stop_cfg.max_steps
         signals: list[float] = []
@@ -498,7 +501,19 @@ class MLXLoopMapper:
                     )
                 )
             )
-            retain_dense = can_be_endpoint or step in decode_set
+            final_camera_pass = camera.pending is not None and bool(
+                camera.pending[0]
+            )
+            camera.pending = None
+            check_camera = (
+                num_frames > 1 and not stopped and camera.needs_camera(step)
+            )
+            retain_dense = (
+                can_be_endpoint
+                or final_camera_pass
+                or check_camera
+                or step in decode_set
+            )
             agg_in = (
                 x0
                 if latent_state is None
@@ -523,7 +538,7 @@ class MLXLoopMapper:
                     consecutive_hits += 1
                 else:
                     consecutive_hits = 0
-                if consecutive_hits >= stop_cfg.patience:
+                if consecutive_hits >= stop_cfg.patience or final_camera_pass:
                     stopped = True
                     newly_stopped = True
                     stop_step = step
@@ -532,9 +547,21 @@ class MLXLoopMapper:
             takes_endpoint = newly_stopped or (
                 not stopped and step == stop_cfg.max_steps
             )
-            if takes_endpoint or step in decode_set:
+            decode_output = takes_endpoint or step in decode_set
+            if decode_output or check_camera:
+                pose = self.camera_head(
+                    cached[self.depth - 1], self.patch_token_start
+                )
+            if decode_output:
                 reconstructions[step] = self._decode_step(
-                    cached, num_frames, height, width, step
+                    cached, pose, num_frames, height, width, step
+                )
+            if check_camera and not stopped and step < stop_cfg.max_steps:
+                camera.observe(
+                    torch.from_numpy(
+                        np.array(pose, dtype=np.float32, copy=True)
+                    ),
+                    signals,
                 )
             del cached
             if stopped and (not decode or step >= decode[-1]):

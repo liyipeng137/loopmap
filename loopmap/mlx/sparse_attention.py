@@ -696,7 +696,7 @@ def attend_with_plan_mlx(
             v_flat_idx = mx.array(flat_q_np[valid_b_np], dtype=mx.int32)
             v_mask_r, v_mask_c = np.nonzero(valid_b_np)
             v_vals = tile_out[mx.array(v_mask_r), mx.array(v_mask_c)]
-            out_hm = out_hm.at[v_flat_idx].set(v_vals)
+            out_hm[v_flat_idx] = v_vals
             mx.eval(out_hm)
         else:
             assert out_hm_np is not None

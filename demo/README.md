@@ -35,7 +35,8 @@ loopmap-infer --checkpoint loopmap.safetensors --images clip.mp4 --video-every 1
     --steps 8 --device cpu --output video.npz
 ```
 
-- `loopmap-demo` stops after at most 8 passes by default; `loopmap-infer` uses the API's default cap of 32 unless `--steps` is set.
+- `loopmap-demo` stops after at most 8 passes by default. `loopmap-infer` uses the API's default cap of 32. Use `--max-steps` to change either limit.
+- Both commands support `--camera-early-stop` to finish one pass after camera predictions stabilize. Omit it for fixed `--steps`. See [camera stability and TSDF initialization](../docs/api.md#camera-stability-and-tsdf-initialization).
 - Both commands support `--long-side`, `--resize-policy {strict,stretch}`, `--accelerate {auto,balanced,sparse,low_vram,off}`, `--memory-efficient {auto,on,offload,low_vram,off}`, and `--num-gpus P` (sequence-parallel CUDA inference on one host).
 - The `python demo/demo.py` and `python scripts/infer.py` compatibility wrappers remain available from a checkout or extracted source distribution.
 
@@ -51,7 +52,9 @@ Load the NPZ with `numpy.load(path, allow_pickle=False)`. Every array shares the
 - `refinement_steps`: scalar pass index `K`
 - `frames`: Unicode string array of image basenames or generated video frame labels such as `000010.png` (zero-based source frame index, not a permanent file)
 
-PLY exports use binary little-endian XYZ + RGB and keep all finite points.
+PLY exports use binary little-endian XYZ + RGB and keep all finite points by default. For fused surface samples install `python -m pip install -e ".[tsdf]"` and pass `--tsdf-init`. Set `--tsdf-max-points` to change the sample count (default 200,000). With `loopmap-infer`, the PLY path defaults to the NPZ path with a `.ply` suffix. With `loopmap-demo`, each exported pass gets its own PLY. The NPZ always retains its original dense point grid.
+
+TSDF PLY files include zero-valued `nx`, `ny`, and `nz` fields between XYZ and RGB for Gaussian splatting readers that require normals. These values are placeholders. The default pixel-sampled PLY layout remains XYZ + RGB.
 
 ## COLMAP binary export
 
@@ -61,6 +64,9 @@ To export a saved pass from the command line:
 
 ```bash
 loopmap-export-colmap out/K_stop.npz scene.zip --max-points 100000
+
+# Fuse a saved RGB-D pass without rerunning the network.
+loopmap-export-colmap out/K_stop.npz scene-tsdf.zip --tsdf-init --max-points 200000
 ```
 
 Extract the archive and open `sparse/0` in COLMAP with `images/` as the image directory:
@@ -68,7 +74,114 @@ Extract the archive and open `sparse/0` in COLMAP with `images/` as the image di
 - Contains modern COLMAP binary files: `rigs.bin`, `frames.bin`, `cameras.bin`, `images.bin`, and `points3D.bin`.
 - Generated PNG names (`frame_000001.png`, …) follow the NPZ view order at inference resolution, with intrinsics and 2D observations shifted by `+0.5` pixels to COLMAP's convention.
 - `--max-points` is a global cap distributed as evenly across views as available observations allow (`--max-points 0` keeps only cameras and images).
-- Each sampled 3D point has one source-pixel observation, not a multi-view track for bundle adjustment.
+- Pixel samples have one source-pixel observation. With `--tsdf-init`, `--max-points` specifies the fused point count (default 200,000). The archive includes the same XYZ and RGB in `sparse/0/points3D.bin` and `sparse/0/points3D.ply`. Fused points have empty tracks because they have no individual source observation.
+
+### Full-resolution COLMAP scene
+
+```bash
+# Install the optional HEIC decoder and TSDF fusion dependencies.
+python -m pip install -e ".[heic,tsdf]"
+
+loopmap-infer-highres --images frames/ --checkpoint loopmap.safetensors \
+    --output scene-high/ --long-side 512 --accelerate low_vram \
+    --camera-early-stop --tsdf-init
+
+# Reuse an existing NPZ with its original photos.
+loopmap-export-colmap scene.npz scene-high.zip --source-images frames/
+```
+
+The first command accepts an image directory and writes a new or empty scene directory. Omit `--checkpoint` to load `facebook/loopmap`. The same command is available as `python -m loopmap.cli.infer_highres` from a checkout.
+
+The inference grid follows `--long-side` and `--resize-policy`. The export uses each photo's oriented dimensions. Upright RGB JPEGs are copied unchanged. Other formats become quality-95 JPEGs. HEIC and HEIF inputs use the container orientation or the EXIF fallback. The loader decodes each HEIC once for inference and export.
+
+The scene contains `images/frame_000001.jpg`, … and `sparse/0/*.bin`. Camera intrinsics and 2D observations use the original image grid. Pixel samples and TSDF fusion use the inference grid. Use `--max-points` for pixel samples (default 100,000, zero for cameras and images only), or `--tsdf-init --tsdf-max-points 200000` for matching fused points in `points3D.bin` and `points3D.ply`.
+
+The second command looks up the original files by the NPZ's `frames` names, in saved order. Supply the same uncropped images used for inference. Add `--tsdf-init` to fuse the saved depth. Without `--source-images`, the ZIP retains its usual inference-resolution PNGs.
+
+### EPO-LM training scene
+
+Install the EPO fork from the `codex/loopmap-epo-intrinsics` working branch in the same Python environment as LoopMap. For adjacent checkouts, run the following from LoopMap.
+
+```bash
+python -m pip install -e ../epo
+python -m pip install -e ".[tsdf]"
+loopmap-infer-highres --images frames/ --checkpoint loopmap.safetensors \
+    --long-side 512 --accelerate low_vram --max-steps 12 --camera-early-stop \
+    --epo-refine --keep-initial --output scene/
+
+# Reuse the original images, poses and Z-depth without running LoopMap again.
+loopmap-infer-highres --from-loopmap scene/ --epo-fov-mode per_frame \
+    --offload --output scene-per-frame/
+```
+
+One LoopMap prediction feeds one EPO-LM solve, with no second network pass.
+The CLI prints wall-clock seconds for each completed stage. `[LoopMap] Total`
+includes image loading, model loading, inference and initial export. `[EPO] Total`
+includes refinement, rectification, export and point cloud initialization.
+Reusing a scene with `--from-loopmap` prints only the EPO total.
+
+Use photos with a common oriented size and one lens. The default
+`--epo-fov-mode shared` fits one focal length, principal point and two radial
+distortion coefficients. `per_frame` fits a separate focal length for each
+image and shares the other parameters. `--epo-camera-model SIMPLE_PINHOLE`
+disables radial correction and cropping. The fine stage defaults to a 1024 px
+long side and `--epo-depth-refit field` propagates the edge depth corrections.
+
+Pass the output directory directly to the trainer.
+
+| Path | Contents |
+|---|---|
+| `images/frame_000001.jpg` | Rectified RGB. RADIAL trims about 1/120 from each side, with a common crop for every view. |
+| `depth/frame_000001.npy` | Float32 camera-Z in final reconstruction units, aligned pixel for pixel to the JPEG. Invalid depth is zero. |
+| `sparse/0/` | PINHOLE cameras, poses, rigs, frames and the chosen initial cloud in `points3D.bin` and `points3D.ply`. |
+| `sparse/0/depths.pth` | Rectified depth and edge mask at the cropped refit resolution, keyed by image stem. Scale each of the first two COLMAP K rows by that axis's depth/RGB size ratio. |
+| `initial/` | With `--keep-initial`, the raw LoopMap cameras and depths. When refining, the original JPEGs are also stored here to keep them separate from rectified RGB. |
+
+`--offload` also moves idle EPO buffers to the CPU during CUDA annealing.
+
+#### Choosing the initial cloud
+
+`--epo-init` enables EPO refinement. With `--epo-refine` or `--from-loopmap`,
+the default is `merge`. The camera solve and RGB-D export are the same in
+every mode.
+
+| Mode | Initial points |
+|---|---|
+| `--epo-init tsdf` | The largest connected triangle component of the refined RGB-D fusion. |
+| `--epo-init epo` | Original colored EPO edge points. This mode does not require Open3D. |
+| `--epo-init merge` | All the TSDF samples, followed by selected EPO edge points. |
+
+`--tsdf-max-points` controls the surface budget (200,000 by default).
+`--max-points` caps edge candidates before filtering (100,000 by default).
+Without EPO, `--tsdf-init` keeps the original LoopMap TSDF behavior.
+For compatibility, `--epo-refine --tsdf-init` still selects TSDF alone
+unless `--epo-init merge` is explicit.
+
+Use `--epo-edge-filter` only in merge mode. The default `depth` requires
+at least two matching views and agreement in at least 80% of the checkable
+views. Agreement means a camera-Z difference of at most 0.02 scene units
+from an actual sample in the projected 3×3 depth neighborhood. Occluded
+and out-of-frame projections are excluded. It keeps the original XYZ and RGB
+and performs no spatial thinning. Use `none` to keep all edge candidates.
+
+Additional presets restrict support to multiple viewing directions separated
+by at least 5 degrees and apply spatial thinning. They require matching EPO
+edge depths and nearby RGB edges. A separate thin-structure selection permits
+lower depth agreement for strong RGB edges away from the TSDF cloud.
+
+| Preset | Views / edge hits / directions | Depth / edge / RGB + depth ratios | TSDF spacing / voxel |
+|---|---|---|---|
+| `strict` | 10 / 6 / 3 | 80% / 35% / 50% | 0.005 / 0.015 |
+| `balanced` | 5 / 3 / 2 | 80% / 20% / 50% | 0.005 / 0.015 |
+| `loose` | 3 / 2 / 2 | 70% / 10% / 35% | 0.005 / 0.015 |
+| `dense` | 3 / 2 / 2 | 70% / 10% / 35% | 0.0025 / 0.0075 |
+
+```bash
+loopmap-infer-highres --from-loopmap scene/ --epo-init tsdf --output surface/
+loopmap-infer-highres --from-loopmap scene/ --epo-init epo --output edges/
+loopmap-infer-highres --from-loopmap scene/ --epo-init merge \
+    --epo-edge-filter depth --output merged/
+```
 
 ## Offline keyframe SLAM
 
