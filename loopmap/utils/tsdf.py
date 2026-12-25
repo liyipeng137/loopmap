@@ -61,14 +61,17 @@ def tsdf_from_frames(
     *,
     max_points: int,
     keep_components: int = 5,
+    voxel_size: float | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Stream CHW RGB, Z, integer-center K and world-to-camera into TSDF."""
     if max_points < 1:
         raise ValueError("TSDF needs a positive point count")
+    if voxel_size is None:
+        voxel_size = 0.02
 
     volume = o3d.pipelines.integration.ScalableTSDFVolume(
-        voxel_length=0.02,
-        sdf_trunc=0.06,
+        voxel_length=voxel_size,
+        sdf_trunc=3 * voxel_size,
         color_type=o3d.pipelines.integration.TSDFVolumeColorType.RGB8,
     )
     for image, z, k, extrinsic in frames:

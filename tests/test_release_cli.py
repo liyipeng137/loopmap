@@ -379,6 +379,8 @@ def test_highres_epo_and_reuse(tmp_path, monkeypatch, tiny_model, capsys):
     assert refine.call_args.kwargs["init"] == "merge"
     assert refine.call_args.kwargs["edge_filter"] == "depth"
     assert refine.call_args.kwargs["tsdf_max_points"] == 200_000
+    assert refine.call_args.kwargs["fine_size"] == 1024
+    assert refine.call_args.kwargs["tsdf_voxel_size"] is None
     assert not refine.call_args.kwargs["offload"]
     _run(
         infer_highres,
@@ -389,6 +391,10 @@ def test_highres_epo_and_reuse(tmp_path, monkeypatch, tiny_model, capsys):
         tmp_path / "second",
         "--epo-fov-mode",
         "per_frame",
+        "--epo-fine-size",
+        960,
+        "--tsdf-voxel-size",
+        0.04,
         "--offload",
         "--device",
         "cuda",
@@ -402,6 +408,8 @@ def test_highres_epo_and_reuse(tmp_path, monkeypatch, tiny_model, capsys):
     assert refine.call_args.args[0] == first / "initial"
     assert refine.call_args.kwargs["images"] == first / "initial/images"
     assert refine.call_args.kwargs["fov_mode"] == "per_frame"
+    assert refine.call_args.kwargs["fine_size"] == 960
+    assert refine.call_args.kwargs["tsdf_voxel_size"] == 0.04
     assert refine.call_args.kwargs["offload"]
 
 

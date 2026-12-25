@@ -60,7 +60,16 @@ def _tsdf_frames(model, scene, depths=None):
         yield color, z, grid_intrinsics(image.camera, size), pose
 
 
-def _initialize(model, scene, init, max_points, tsdf_max_points, edge_filter):
+def _initialize(
+    model,
+    scene,
+    init,
+    *,
+    max_points,
+    tsdf_max_points,
+    tsdf_voxel_size,
+    edge_filter,
+):
     """Change only the initial cloud of an exported training scene."""
     sparse = scene / "sparse/0"
     ply = sparse / "points3D.ply"
@@ -81,6 +90,7 @@ def _initialize(model, scene, init, max_points, tsdf_max_points, edge_filter):
         _tsdf_frames(model, scene, depths),
         max_points=tsdf_max_points,
         keep_components=1,
+        voxel_size=tsdf_voxel_size,
     )
     if init == "merge" and model.num_points3D():
         candidates = list(model.points3D.values())
@@ -115,6 +125,7 @@ def refine_scene(
     init: str = "merge",
     edge_filter: str = DEFAULT_EDGE_FILTER,
     tsdf_max_points: int = 200_000,
+    tsdf_voxel_size: float | None = None,
 ) -> None:
     """Export a single EPO-LM solve as a pinhole RGB-D training scene."""
     if init not in ("tsdf", "epo", "merge"):
@@ -146,5 +157,13 @@ def refine_scene(
         del solver
         model = export_training_scene(raw, images, scene)
 
-    _initialize(model, scene, init, max_points, tsdf_max_points, edge_filter)
+    _initialize(
+        model,
+        scene,
+        init,
+        max_points=max_points,
+        tsdf_max_points=tsdf_max_points,
+        tsdf_voxel_size=tsdf_voxel_size,
+        edge_filter=edge_filter,
+    )
     print(f"{model.num_reg_images()} views, {model.num_points3D()} points")

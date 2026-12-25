@@ -152,6 +152,8 @@ every mode.
 | `--epo-init merge` | All the TSDF samples, followed by selected EPO edge points. |
 
 `--tsdf-max-points` controls the surface budget (200,000 by default).
+For EPO `tsdf` and `merge` modes, `--tsdf-voxel-size` sets the voxel length
+in scene units (default 0.02). The truncation distance is three voxel lengths.
 `--max-points` caps edge candidates before filtering (100,000 by default).
 Without EPO, `--tsdf-init` keeps the original LoopMap TSDF behavior.
 For compatibility, `--epo-refine --tsdf-init` still selects TSDF alone

@@ -18,6 +18,7 @@ import torch
 from loopmap.cli._arguments import (
     empty_output_directory,
     image_paths,
+    nonnegative_finite,
     positive_int,
     resolve_tsdf_points,
     validate_device,
@@ -174,6 +175,11 @@ def main() -> None:
         help="EPO fine long side in pixels (default: 1024)",
     )
     epo.add_argument(
+        "--tsdf-voxel-size",
+        type=nonnegative_finite,
+        help="TSDF voxel length after EPO in scene units (default: 0.02)",
+    )
+    epo.add_argument(
         "--epo-depth-refit",
         choices=("field", "lstsq"),
         help="dense depth correction (default: field)",
@@ -202,6 +208,11 @@ def main() -> None:
         args.tsdf_init = args.epo_init != "epo"
     if args.epo_edge_filter and args.epo_init != "merge":
         parser.error("--epo-edge-filter requires EPO merge mode")
+    if args.tsdf_voxel_size is not None:
+        if args.tsdf_voxel_size == 0:
+            parser.error("--tsdf-voxel-size must be positive")
+        if args.epo_init not in ("tsdf", "merge"):
+            parser.error("--tsdf-voxel-size requires EPO tsdf or merge mode")
     if not args.epo_refine and (
         args.epo_camera_model
         or args.epo_fov_mode
@@ -258,6 +269,7 @@ def main() -> None:
                     init=args.epo_init,
                     edge_filter=args.epo_edge_filter or DEFAULT_EDGE_FILTER,
                     tsdf_max_points=tsdf_points,
+                    tsdf_voxel_size=args.tsdf_voxel_size,
                 )
                 _log_total("EPO", started, device)
                 if args.keep_initial:
