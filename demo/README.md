@@ -92,9 +92,9 @@ loopmap-export-colmap scene.npz scene-high.zip --source-images frames/
 
 The first command accepts an image directory and writes a new or empty scene directory. Omit `--checkpoint` to load `facebook/loopmap`. The same command is available as `python -m loopmap.cli.infer_highres` from a checkout.
 
-The inference grid follows `--long-side` and `--resize-policy`. The export uses each photo's oriented dimensions. Upright RGB JPEGs are copied unchanged. Other formats become quality-95 JPEGs. HEIC and HEIF inputs use the container orientation or the EXIF fallback. The loader decodes each HEIC once for inference and export.
+The inference grid follows `--long-side` and `--resize-policy`. The export uses each photo's oriented dimensions. `loopmap-infer-highres` keeps JPEG and PNG filenames and converts other formats to PNG with the original stem. Stems must be unique ignoring case. HEIC and HEIF inputs use the container orientation or the EXIF fallback. The loader decodes each HEIC once for inference and export.
 
-The scene contains `images/frame_000001.jpg`, … and `sparse/0/*.bin`. Camera intrinsics and 2D observations use the original image grid. Pixel samples and TSDF fusion use the inference grid. Use `--max-points` for pixel samples (default 100,000, zero for cameras and images only), or `--tsdf-init --tsdf-max-points 200000` for matching fused points in `points3D.bin` and `points3D.ply`.
+The scene contains `images/<filename>` and `sparse/0/*.bin`. Camera intrinsics and 2D observations use the original image grid. Pixel samples and TSDF fusion use the inference grid. Use `--max-points` for pixel samples (default 100,000, zero for cameras and images only), or `--tsdf-init --tsdf-max-points 200000` for matching fused points in `points3D.bin` and `points3D.ply`.
 
 The second command looks up the original files by the NPZ's `frames` names, in saved order. Supply the same uncropped images used for inference. Add `--tsdf-init` to fuse the saved depth. Without `--source-images`, the ZIP retains its usual inference-resolution PNGs.
 
@@ -131,11 +131,11 @@ Pass the output directory directly to the trainer.
 
 | Path | Contents |
 |---|---|
-| `images/frame_000001.jpg` | Rectified RGB. RADIAL trims about 1/120 from each side, with a common crop for every view. |
-| `depth/frame_000001.npy` | Float32 camera-Z in final reconstruction units, aligned pixel for pixel to the JPEG. Invalid depth is zero. |
+| `images/<filename>` | Rectified RGB. RADIAL trims about 1/120 from each side, with a common crop for every view. |
+| `depth/<stem>.npy` | Float32 camera-Z in final reconstruction units, aligned pixel for pixel to the image. Invalid depth is zero. |
 | `sparse/0/` | PINHOLE cameras, poses, rigs, frames and the chosen initial cloud in `points3D.bin` and `points3D.ply`. |
 | `sparse/0/depths.pth` | Rectified depth and edge mask at the cropped refit resolution, keyed by image stem. Scale each of the first two COLMAP K rows by that axis's depth/RGB size ratio. |
-| `initial/` | With `--keep-initial`, the raw LoopMap cameras and depths. When refining, the original JPEGs are also stored here to keep them separate from rectified RGB. |
+| `initial/` | With `--keep-initial`, the raw LoopMap cameras and depths. When refining, the original images are also stored here to keep them separate from rectified RGB. |
 
 `--offload` also moves idle EPO buffers to the CPU during CUDA annealing.
 

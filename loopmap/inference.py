@@ -139,14 +139,15 @@ def load_image_sequence(
     patch_size: int = 16,
     resize_policy: ResizePolicy = "strict",
     source_jpegs: Sequence[Path | None] | None = None,
+    source_pngs: Sequence[Path | None] | None = None,
 ) -> ImageSequence:
     """Load EXIF-oriented RGB images and preserve their resize transforms.
 
     All frames use the first frame's inference grid. By default oriented
     source aspect ratios must match to within 1%; use ``"stretch"`` to
     explicitly allow different ratios. Frame order follows ``paths``.
-    Optional ``source_jpegs`` destinations save the same oriented pixels at
-    source resolution before resizing. None entries skip JPEG encoding.
+    Optional ``source_jpegs`` and ``source_pngs`` destinations save the oriented
+    pixels at source resolution before resizing. None entries skip encoding.
     """
     from PIL import Image
 
@@ -156,6 +157,8 @@ def load_image_sequence(
         raise ValueError("resize_policy must be 'strict' or 'stretch'.")
     if source_jpegs is not None and len(source_jpegs) != len(paths):
         raise ValueError("source_jpegs must have one entry per image")
+    if source_pngs is not None and len(source_pngs) != len(paths):
+        raise ValueError("source_pngs must have one entry per image")
 
     register_heif_if_needed(paths)
     with Image.open(paths[0]) as source:
@@ -182,6 +185,8 @@ def load_image_sequence(
             )
         if source_jpegs is not None and source_jpegs[index] is not None:
             save_jpeg(image, source_jpegs[index])
+        if source_pngs is not None and source_pngs[index] is not None:
+            image.save(source_pngs[index], format="PNG")
         resized = image.resize(size_hw[::-1], Image.Resampling.BICUBIC)
         rgb = np.asarray(resized, dtype=np.float32) / 255.0
         frames[index] = rgb.transpose(2, 0, 1)

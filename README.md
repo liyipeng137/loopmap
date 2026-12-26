@@ -137,9 +137,9 @@ loopmap-infer-highres --checkpoint loopmap.safetensors --images frames/ \
     --long-side 512 --accelerate low_vram --camera-early-stop --output scene/
 ```
 
-For 1920×1440 photos this runs inference at 512×384 and writes 1920×1440 JPEGs to `scene/images/` with the matching reconstruction in `scene/sparse/0/`. See [full-resolution export](demo/README.md#full-resolution-colmap-scene) for HEIC, TSDF and reusing saved predictions.
+For 1920×1440 photos this runs inference at 512×384 and writes 1920×1440 images to `scene/images/` with the matching reconstruction in `scene/sparse/0/`. JPEG and PNG files keep their names. HEIC and HEIF files become PNGs with the original stems. See [full-resolution export](demo/README.md#full-resolution-colmap-scene) for HEIC, TSDF and reusing saved predictions.
 
-Add [`--epo-refine`](demo/README.md#epo-lm-training-scene) with the EPO fork and TSDF extra to refine cameras and depth after LoopMap. The default initialization combines the largest TSDF surface with depth-supported EPO edges. Select `--epo-init tsdf`, `--epo-init epo` or `--epo-init merge` to choose the point source. The training scene contains rectified JPEGs, a PINHOLE COLMAP reconstruction and matching float32 camera-Z maps in `depth/`.
+Add [`--epo-refine`](demo/README.md#epo-lm-training-scene) with the EPO fork and TSDF extra to refine cameras and depth after LoopMap. The default initialization combines the largest TSDF surface with depth-supported EPO edges. Select `--epo-init tsdf`, `--epo-init epo` or `--epo-init merge` to choose the point source. The training scene contains rectified images, a PINHOLE COLMAP reconstruction and matching float32 camera-Z maps in `depth/`.
 
 ### Optional camera stopping and TSDF initialization
 

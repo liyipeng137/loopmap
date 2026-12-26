@@ -9,7 +9,8 @@
 - Invalid CLI inputs fail before inference, decoder work, or output writes.
 - Video capture is released on decoder and frame-write errors.
 - Tiny CPU inference writes usable NPZ/PLY and converts to a COLMAP bundle.
-- High-resolution export decodes HEIC once, preserves TSDF geometry and
+- High-resolution export preserves source stems, rejects depth key collisions,
+  decodes HEIC once, preserves TSDF geometry and
   matches original images by frame name when reusing a saved NPZ.
 - Direct and cached EPO refinement use the same original images, poses
   and depth, without a second inference pass or synthetic confidence.
@@ -290,11 +291,27 @@ def test_highres_heic_single_decode(tmp_path, monkeypatch, tiny_model, capsys):
     assert sorted(opened) == ["a.heic", "b.heic", "c.heic"]
     inputs = loop.call_args.args[0]
     assert inputs.shape == (3, 3, 32, 16)
-    for i, value in enumerate([30, 120, 210]):
+    for i, (name, value) in enumerate([("a", 30), ("b", 120), ("c", 210)]):
         assert abs(inputs[i].mean().item() * 255 - value) < 5
-        with Image.open(output / f"images/frame_{i + 1:06d}.jpg") as view:
+        with Image.open(output / "images" / f"{name}.png") as view:
+            assert view.format == "PNG"
             assert view.size == (32, 64)
             assert abs(view.getpixel((0, 0))[0] - value) < 5
+
+
+def test_highres_rejects_duplicate_stems(tmp_path, monkeypatch, capsys):
+    for name in ("view.png", "view.HEIC"):
+        (tmp_path / name).touch()
+    with pytest.raises(SystemExit, match="2"):
+        _run(
+            infer_highres,
+            monkeypatch,
+            "--images",
+            tmp_path,
+            "--output",
+            tmp_path / "scene",
+        )
+    assert "image stems must be unique" in capsys.readouterr().err
 
 
 def test_export_colmap_matches_source_frames(tmp_path, monkeypatch):
@@ -330,23 +347,27 @@ def test_highres_epo_and_reuse(tmp_path, monkeypatch, tiny_model, capsys):
     monkeypatch.setattr("loopmap.utils.tsdf", Namespace(), raising=False)
     images = tmp_path / "images"
     images.mkdir()
-    for i in range(3):
-        Image.new("RGB", (32, 32), (i * 50, 0, 0)).save(images / f"{i}.png")
+    names = ["cam.012.PNG", "IMG_0082.JPG", "视角 3.jpeg"]
+    for i, name in enumerate(names):
+        Image.new("RGB", (32, 32), (i * 50, 0, 0)).save(images / name)
     load = Mock(return_value=LoopMapper(tiny_model, "cpu"))
     monkeypatch.setattr(LoopMapper, "from_pretrained", load)
 
     def export(initial, scene, *, images, **options):
         assert (initial / "cameras.bin").is_file()
         data = torch.load(initial / "depths.pth", weights_only=True)
-        assert set(data) == {f"frame_{i:06d}" for i in range(1, 4)}
+        assert {p.name for p in images.iterdir()} == set(names)
+        assert set(data) == {Path(name).stem for name in names}
+        records = (initial / "images.bin").read_bytes()
         for path in images.iterdir():
+            assert path.name.encode("utf-8") + b"\0" in records
             assert set(data[path.stem]) == {"depth"}
             assert data[path.stem]["depth"].shape == (16, 16)
             with Image.open(path) as rgb:
                 assert rgb.size == (32, 32)
         # The next call must see the original RGB, not this training image.
         (scene / "images").mkdir(parents=True)
-        Image.new("RGB", (30, 30)).save(scene / "images/frame_000001.jpg")
+        Image.new("RGB", (30, 30)).save(scene / "images" / names[0])
 
     refine = Mock(side_effect=export)
     monkeypatch.setitem(
@@ -616,7 +637,7 @@ def test_tsdf_inference_and_colmap(tmp_path, monkeypatch):
         "--device",
         "cpu",
     )
-    with Image.open(high / "images/frame_000001.jpg") as image:
+    with Image.open(high / "images/0.png") as image:
         assert image.size == (240, 240)
     cameras = (high / "sparse/0/cameras.bin").read_bytes()
     assert struct.unpack_from("<iiQQ4d", cameras, 8) == (

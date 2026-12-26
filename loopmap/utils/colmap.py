@@ -144,22 +144,26 @@ def _validate_inputs(
     return max_points
 
 
-def _write_source_jpeg(
+def _write_source_image(
     out: ZipFile, name: str, path: str | Path
 ) -> tuple[int, int]:
     """Return the dimensions of the oriented pixels written to the archive."""
+    png = name.lower().endswith(".png")
     with Image.open(path) as source:
         if (
-            source.format == "JPEG"
+            source.format == ("PNG" if png else "JPEG")
             and source.mode == "RGB"
             and source.getexif().get(274, 1) == 1
         ):
             out.write(path, name, ZIP_STORED)
             return source.size
         image, _ = oriented_rgb(source)
-    with io.BytesIO() as jpeg:
-        save_jpeg(image, jpeg)
-        out.writestr(name, jpeg.getvalue(), ZIP_STORED)
+    with io.BytesIO() as encoded:
+        if png:
+            image.save(encoded, format="PNG")
+        else:
+            save_jpeg(image, encoded)
+        out.writestr(name, encoded.getvalue(), ZIP_STORED)
     return image.size
 
 
@@ -176,6 +180,7 @@ def write_colmap_zip(
     filter_black: bool = False,
     filter_white: bool = False,
     source_images: Sequence[str | Path] | None = None,
+    preserve_source_names: bool = False,
 ) -> None:
     """Write a ZIP with ``sparse/0/*.bin`` and the corresponding images.
 
@@ -186,6 +191,7 @@ def write_colmap_zip(
     By default the images are inference-resolution PNGs. With ``source_images``,
     supply the uncropped originals in inference order. The export uses oriented
     JPEGs and maps both intrinsics and observations to each source grid.
+    Set ``preserve_source_names`` for named JPEG or PNG source images.
     World poses and scale are preserved. At most
     ``max_points`` eligible pixels are sampled, balanced across views as far as
     their available pixels allow. Nonfinite colors are black in the PNG and
@@ -267,9 +273,12 @@ def write_colmap_zip(
                 if source_images is None:
                     name += ".png"
                 else:
-                    name += ".jpg"
-                    export_width, export_height = _write_source_jpeg(
-                        out, f"images/{name}", source_images[index]
+                    source = Path(source_images[index])
+                    name = (
+                        source.name if preserve_source_names else name + ".jpg"
+                    )
+                    export_width, export_height = _write_source_image(
+                        out, f"images/{name}", source
                     )
                 # Shift to COLMAP's corner origin before undoing the resize.
                 # Patch alignment may round the two axes differently.
@@ -312,7 +321,7 @@ def write_colmap_zip(
                         image_id,
                     )
                 )
-                image_records.write(name.encode("ascii") + b"\0")
+                image_records.write(name.encode("utf-8") + b"\0")
                 budget = quotas[index]
                 if source_images is None or budget:
                     rgb = images[index].transpose(1, 2, 0)

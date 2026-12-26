@@ -43,20 +43,22 @@ def _log_total(stage: str, started: float, device: str) -> None:
 def _infer(args, root: Path, tsdf_points: int | None) -> None:
     """Materialize the oriented views and release LoopMap before refinement."""
     paths = image_paths(args.images.expanduser(), extra_suffixes=HEIF_SUFFIXES)
+    if len({path.stem.casefold() for path in paths}) != len(paths):
+        raise ValueError("image stems must be unique for COLMAP and depth maps")
     with TemporaryDirectory(dir=root.parent) as temporary:
         staging = Path(temporary)
-        # Encode non-JPEG sources while the original pixels are in memory.
-        jpegs = [
+        # EPO reads JPEG and PNG. Convert HEIF while its pixels are in memory.
+        pngs = [
             None
-            if p.suffix.lower() in {".jpg", ".jpeg"}
-            else staging / f"source_{i:06d}.jpg"
-            for i, p in enumerate(paths)
+            if p.suffix.lower() in {".jpg", ".jpeg", ".png"}
+            else staging / p.with_suffix(".png").name
+            for p in paths
         ]
         sequence = load_image_sequence(
             paths,
             long_side=args.long_side,
             resize_policy=args.resize_policy,
-            source_jpegs=jpegs,
+            source_pngs=pngs,
         )
         if (
             args.epo_refine
@@ -73,8 +75,9 @@ def _infer(args, root: Path, tsdf_points: int | None) -> None:
             archive,
             images=images.numpy(),
             source_images=[
-                jpeg or path for jpeg, path in zip(jpegs, paths, strict=True)
+                png or path for png, path in zip(pngs, paths, strict=True)
             ],
+            preserve_source_names=True,
             camera_to_world=result.camera_to_world.cpu().numpy(),
             intrinsics=result.intrinsics.cpu().numpy(),
             points=result.points.cpu().numpy()
@@ -93,12 +96,10 @@ def _infer(args, root: Path, tsdf_points: int | None) -> None:
             (root / "sparse/0").rename(initial)
         else:
             shutil.copytree(root / "sparse/0", initial)
-        # Match the COLMAP export order. LoopMap has no confidence head.
+        # File extensions can change the sort order after HEIF conversion.
         depths = {
             path.stem: {"depth": z}
-            for path, z in zip(
-                image_paths(root / "images"), result.depth.cpu(), strict=True
-            )
+            for path, z in zip(paths, result.depth.cpu(), strict=True)
         }
         torch.save(depths, initial / "depths.pth")
     print(f"{result.refinement_steps} refinement passes")
